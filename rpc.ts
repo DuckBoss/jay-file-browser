@@ -1,6 +1,7 @@
 import { Rpc } from "@opencode/plugin/rpc"
 
 export const MAX_PREVIEW_BYTES = 128 * 1024
+export const MAX_DIFF_BYTES = 128 * 1024
 export const MAX_EXCERPT_BYTES = 32 * 1024
 export const MAX_WATCH_DIRECTORIES = 64
 // Renew only the watch lease; file and Git reads are driven by invalidations.
@@ -31,6 +32,14 @@ const watchPath = { type: "string", maxLength: 4096 } as const
 const gitFileStates = ["staged", "unstaged", "mixed", "untracked", "conflict"] as const
 export type GitFileState = (typeof gitFileStates)[number]
 export type GitStatusOutput = { files: { path: string; state: GitFileState }[] }
+
+const gitDiffKinds = ["staged", "unstaged", "untracked"] as const
+export type GitDiffInput = { readonly sessionID: string; readonly path: string }
+export type GitDiffSection = { readonly kind: (typeof gitDiffKinds)[number]; readonly patch: string }
+export type GitDiffOutput =
+  | { readonly kind: "diff"; readonly sections: readonly GitDiffSection[] }
+  | { readonly kind: "empty" }
+  | { readonly kind: "error"; readonly message: string }
 
 export type PreviewInput = {
   readonly sessionID: string
@@ -109,6 +118,33 @@ export const FilesRpc = Rpc.define({
           },
         },
         required: ["files"],
+        additionalProperties: false,
+      },
+    },
+    gitDiff: {
+      input: {
+        type: "object",
+        properties: { sessionID: watchKeyProperties.sessionID, path: { ...watchPath, minLength: 1 } },
+        required: ["sessionID", "path"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: {
+          kind: { enum: ["diff", "empty", "error"] },
+          sections: {
+            type: "array",
+            maxItems: gitDiffKinds.length,
+            items: {
+              type: "object",
+              properties: { kind: { enum: [...gitDiffKinds] }, patch: { type: "string", maxLength: MAX_DIFF_BYTES } },
+              required: ["kind", "patch"],
+              additionalProperties: false,
+            },
+          },
+          message: { type: "string" },
+        },
+        required: ["kind"],
         additionalProperties: false,
       },
     },
