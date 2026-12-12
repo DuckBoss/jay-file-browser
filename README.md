@@ -14,7 +14,7 @@ Clone this repository on the machine running the OpenCode server. Add the checko
 }
 ```
 
-This entry loads both the server and terminal parts. No `cli.json` entry is needed.
+This entry loads both the server and terminal parts. No `cli.json` entry is needed. If switching from a copy in `~/.config/opencode/plugins/jay-file-browser`, move that copy out of `plugins/` so OpenCode doesn't keep loading it.
 
 ## Use
 
