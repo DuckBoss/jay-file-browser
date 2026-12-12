@@ -1,11 +1,21 @@
+import { execFile } from "node:child_process"
 import { constants } from "node:fs"
 import { open, readlink, realpath, type FileHandle } from "node:fs/promises"
 import { isAbsolute, relative, resolve, sep } from "node:path"
+import { promisify } from "node:util"
 import { Plugin } from "@opencode/plugin"
-import { FilesRpc, MAX_EXCERPT_BYTES, MAX_PREVIEW_BYTES, type ExplainInput, type PreviewInput, type PreviewOutput } from "./rpc.js"
+import { FilesRpc, MAX_EXCERPT_BYTES, MAX_PREVIEW_BYTES, type ExplainInput, type GitFileState, type GitStatusOutput, type PreviewInput, type PreviewOutput } from "./rpc.js"
 
 // Linux O_PATH pins the object without opening it for I/O (including devices).
 const O_PATH = 1 << 21
+const runGit = promisify(execFile)
+
+function gitFileState(xy: string): GitFileState {
+  if (xy === "??") return "untracked"
+  if (xy.includes("U") || xy === "AA" || xy === "DD") return "conflict"
+  if (xy[0] === " ") return "unstaged"
+  return xy[1] === " " ? "staged" : "mixed"
+}
 
 function isInside(root: string, path: string) {
   if (!isAbsolute(path)) return false
@@ -29,6 +39,34 @@ export default Plugin.define({
   id: "local.jay-file-browser.server",
   async setup(ctx) {
     const registration = await ctx.rpc.register(FilesRpc, {
+      gitStatus: async (rawInput, { signal }): Promise<GitStatusOutput> => {
+        const { sessionID } = rawInput as { sessionID: string }
+        const session = await ctx.session.get({ sessionID })
+        const directory = session.location.directory
+        if (directory !== ctx.location.directory) throw new Error("Session directory changed.")
+
+        // Porcelain paths start at the worktree root; file.list paths start at the session directory.
+        const prefix = session.subpath && session.subpath !== "." ? `${session.subpath}/` : ""
+        try {
+          const { stdout } = await runGit("git", [
+            "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+            "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--ignore-submodules=all", "--", ".",
+          ], { cwd: directory, signal, timeout: 5000, maxBuffer: 4 * 1024 * 1024, encoding: "utf8" })
+          const files: GitStatusOutput["files"] = []
+          for (const record of stdout.split("\0")) {
+            if (!record) continue
+            const path = record.slice(3)
+            if (path.startsWith(prefix)) {
+              files.push({ path: path.slice(prefix.length), state: gitFileState(record.slice(0, 2)) })
+            }
+          }
+          return { files }
+        } catch {
+          signal.throwIfAborted()
+          // Git is optional. A non-repository or failed status read still has a browsable tree.
+          return { files: [] }
+        }
+      },
       preview: async (rawInput) => {
         const input = rawInput as Partial<PreviewInput> | null
         if (
