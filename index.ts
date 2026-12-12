@@ -1,8 +1,17 @@
 import { constants } from "node:fs"
-import { open, realpath, type FileHandle } from "node:fs/promises"
+import { open, readlink, realpath, type FileHandle } from "node:fs/promises"
 import { isAbsolute, relative, resolve, sep } from "node:path"
 import { Plugin } from "@opencode/plugin"
 import { MAX_PREVIEW_BYTES, PreviewRpc, type PreviewInput, type PreviewOutput } from "./rpc.js"
+
+// Linux O_PATH pins the object without opening it for I/O (including devices).
+const O_PATH = 1 << 21
+
+function isInside(root: string, path: string) {
+  if (!isAbsolute(path)) return false
+  const inside = relative(root, path)
+  return inside !== "" && inside !== ".." && !inside.startsWith(`..${sep}`) && !isAbsolute(inside)
+}
 
 const unavailable = (message: string): PreviewOutput => ({
   kind: "error",
@@ -44,29 +53,36 @@ export default Plugin.define({
         if (session.location.directory !== input.directory) {
           return unavailable("The session's working directory changed. Reopen Files.")
         }
+        if (process.platform !== "linux") {
+          return unavailable("Secure previews require a Linux server with procfs.")
+        }
 
         let root: string
         let target: string
         try {
-          root = await realpath(input.directory)
+          root = await realpath(session.location.directory)
           target = await realpath(resolve(root, input.path))
         } catch {
           return unavailable("The file is no longer available.")
         }
 
-        const inside = relative(root, target)
-        if (inside === "" || inside === ".." || inside.startsWith(`..${sep}`) || isAbsolute(inside)) {
+        if (!isInside(root, target)) {
           return unavailable("The file is outside the session working directory.")
         }
 
+        let pinned: FileHandle | undefined
         let handle: FileHandle | undefined
         try {
-          handle = await open(
-            target,
-            constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW,
-          )
-          const stats = await handle.stat()
+          pinned = await open(target, O_PATH | constants.O_NOFOLLOW)
+          const descriptor = `/proc/self/fd/${pinned.fd}`
+          // A parent can change after realpath(). Verify the pinned object, then
+          // reopen that same object for reading without resolving target again.
+          if (!isInside(root, await readlink(descriptor))) {
+            return unavailable("The file is no longer inside the session working directory.")
+          }
+          const stats = await pinned.stat()
           if (!stats.isFile()) return unavailable("Only regular files can be previewed.")
+          handle = await open(descriptor, constants.O_RDONLY)
 
           const buffer = Buffer.alloc(MAX_PREVIEW_BYTES + 1)
           let length = 0
@@ -100,6 +116,7 @@ export default Plugin.define({
           return unavailable("Could not read this file.")
         } finally {
           if (handle) await handle.close().catch(() => {})
+          if (pinned) await pinned.close().catch(() => {})
         }
       },
     })
