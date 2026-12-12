@@ -3,7 +3,7 @@ import { Plugin, usePlugin } from "@opencode/plugin/tui"
 import type { PanelInput } from "@opencode/plugin/tui/context"
 import { pathToFiletype, SyntaxStyle, TextAttributes, type CodeRenderable, type KeyEvent, type MouseEvent as TuiMouseEvent } from "@opentui/core"
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js"
-import { FilesRpc, MAX_EXCERPT_BYTES, type PreviewOutput } from "./rpc.js"
+import { FilesRpc, MAX_EXCERPT_BYTES, type GitFileState, type GitStatusOutput, type PreviewOutput } from "./rpc.js"
 
 const PANEL_NAME = "local.jay-file-browser"
 const TOAST_DURATION = 3000
@@ -25,7 +25,7 @@ type PreviewState =
   | { readonly kind: "error"; readonly path: string; readonly message: string }
 
 type TreeRow =
-  | { readonly kind: "entry"; readonly path: string; readonly type: FileSystemEntry["type"]; readonly depth: number }
+  | { readonly kind: "entry"; readonly path: string; readonly type: FileSystemEntry["type"]; readonly depth: number; readonly state?: GitFileState }
   | { readonly kind: "status"; readonly depth: number; readonly status: "loading" | "error" | "empty" }
 
 const baseName = (path: string) => {
@@ -54,6 +54,14 @@ function FilesPanel(props: {
   const [treeVersion, setTreeVersion] = createSignal(0)
   const [selectedFile, setSelectedFile] = createSignal<string>()
   const [preview, setPreview] = createSignal<PreviewState>({ kind: "empty" })
+  const [gitStates, setGitStates] = createSignal<ReadonlyMap<string, GitFileState>>(new Map())
+  const decorations = {
+    staged: { badge: "S", fg: theme.text.feedback.success.base },
+    unstaged: { badge: "W", fg: theme.text.feedback.warning.base },
+    mixed: { badge: "SW", fg: theme.syntax.keyword },
+    untracked: { badge: "?", fg: theme.text.feedback.info.base },
+    conflict: { badge: "!", fg: theme.text.feedback.error.base },
+  } as const
   const [rowPress, setRowPress] = createSignal<{ path: string; x: number; y: number }>()
   const [buttonPress, setButtonPress] = createSignal<{ kind: "chat" | "back"; x: number; y: number }>()
 
@@ -81,6 +89,7 @@ function FilesPanel(props: {
     if (!directory()) return []
 
     const open = new Set(expanded())
+    const states = gitStates()
     const output: TreeRow[] = []
 
     const walk = (dir: string, depth: number) => {
@@ -98,7 +107,7 @@ function FilesPanel(props: {
         return
       }
       for (const entry of entries) {
-        output.push({ kind: "entry", path: entry.path, type: entry.type, depth })
+        output.push({ kind: "entry", path: entry.path, type: entry.type, depth, state: states.get(entry.path) })
         if (entry.type === "directory" && open.has(entry.path)) walk(entry.path, depth + 1)
       }
     }
@@ -196,7 +205,16 @@ function FilesPanel(props: {
     if (saved && (saved.sessionID !== sessionID || (dir !== undefined && saved.directory !== dir))) {
       props.setExcerpt(undefined)
     }
-    if (dir) loadDirectory("", dir, scope)
+    setGitStates(new Map())
+    if (dir) {
+      loadDirectory("", dir, scope)
+      const version = scope
+      void context.client.rpc(FilesRpc).gitStatus({ sessionID }, { location: { directory: dir } }).then((result) => {
+        if (scope !== version) return
+        const { files } = result as GitStatusOutput
+        setGitStates(new Map(files.map(({ path, state }) => [path, state])))
+      }).catch(() => {}) // Optional decoration must not prevent browsing.
+    }
   }
 
   createEffect(() => {
@@ -279,6 +297,7 @@ function FilesPanel(props: {
   // OpenCode intercepts Escape to clear highlights before its keymap dispatches it.
   context.renderer.keyInput.prependListener("keypress", onEscape)
   onCleanup(() => {
+    scope++
     context.renderer.off("selection", onSelection)
     context.renderer.keyInput.off("keypress", onEscape)
     fileJob++
@@ -418,13 +437,15 @@ function FilesPanel(props: {
                     fg={
                       row.type === "directory"
                         ? theme.text.action.primary.base
-                        : selectedFile() === row.path
-                          ? theme.text.base
-                          : theme.text.muted
+                        : row.state
+                          ? decorations[row.state].fg
+                          : selectedFile() === row.path ? theme.text.base : theme.text.muted
                     }
                     attributes={row.type === "directory" || selectedFile() === row.path ? TextAttributes.BOLD : 0}
                   >
-                    {`${row.type === "directory" ? (expanded().includes(row.path) ? "▾ " : "▸ ") : "· "}${baseName(row.path)}`}
+                    {row.type === "directory"
+                      ? (expanded().includes(row.path) ? "▾" : "▸")
+                      : row.state ? decorations[row.state].badge : "·"} {baseName(row.path)}
                   </text>
 
                 </box>

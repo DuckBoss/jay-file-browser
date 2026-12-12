@@ -18,10 +18,24 @@ This entry loads both the server and terminal parts. No `cli.json` entry is need
 
 ## Use
 
-1. Open a session and run `/files` from the composer. Click a folder to expand it or a file to preview it.
+1. Open a session and run `/files` from the composer. Click a folder to expand it or a file to preview it. Supported file types are syntax-highlighted using the active theme; files without an available grammar are shown as plain text.
 2. Drag over the text you want explained. Click **Chat** or press **Esc** with the Files panel focused to return to the composer.
 3. Run `/explain`. Check the destination model and relative file path, then confirm. The reply appears in a dialog, not in your chat transcript.
 
 Previews are limited to regular UTF-8 text files up to 128 KiB. Symlinks that resolve outside the session's working directory are not previewed.
 
 Previewing does not call a model. `/explain` needs a selected model and sends the highlighted text (up to 32 KiB) and its relative path to that model's provider only after you confirm. It does not send the rest of the file or chat history, and it does not enable tools. Avoid sending sensitive text to a provider you don't trust.
+
+### Git status in the tree
+
+When Git is available on the server, `/files` takes a status snapshot for the session directory. Changed filenames use theme colors and a badge:
+
+| Badge | Meaning |
+| --- | --- |
+| `S` | Staged changes only |
+| `W` | Unstaged working-tree changes only |
+| `SW` | Both staged and unstaged changes |
+| `?` | Untracked file |
+| `!` | Unresolved merge conflict |
+
+Reopen `/files` after staging or editing to refresh the colors. Clean files and files outside a Git checkout retain their normal appearance. Deleted files have no row in the working-directory tree.
