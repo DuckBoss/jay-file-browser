@@ -10,7 +10,8 @@
   "files": [
     "index.ts",
     "rpc.ts",
-    "tui.tsx"
+    "tui.tsx",
+    "watch.ts"
   ],
   "dependencies": {
     "@opencode/client": "2.5.1",

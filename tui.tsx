@@ -3,12 +3,13 @@ import { Plugin, usePlugin } from "@opencode/plugin/tui"
 import type { PanelInput } from "@opencode/plugin/tui/context"
 import { pathToFiletype, SyntaxStyle, TextAttributes, type BoxRenderable, type CodeRenderable, type KeyEvent, type MouseEvent as TuiMouseEvent, type ScrollBoxRenderable } from "@opentui/core"
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, untrack } from "solid-js"
-import { FilesRpc, MAX_EXCERPT_BYTES, type GitFileState, type GitStatusOutput, type PreviewOutput } from "./rpc.js"
+import { FilesRpc, MAX_EXCERPT_BYTES, MAX_WATCH_DIRECTORIES, WATCH_RENEW_MS, type GitFileState, type GitStatusOutput, type PreviewOutput, type WatchInvalidation, type WatchStatus } from "./rpc.js"
 
 const PANEL_NAME = "local.jay-file-browser"
 const TOAST_DURATION = 3000
 const TREE_WIDTH = 30
 const WIDE_MIN_WIDTH = 72
+const REFRESH_HINT_MIN_WIDTH = 40
 const encoder = new TextEncoder()
 
 type Excerpt = {
@@ -24,7 +25,14 @@ type PreviewState =
   | { readonly kind: "text"; readonly path: string; readonly text: string }
   | { readonly kind: "error"; readonly path: string; readonly message: string }
 
-type EntryRow = { readonly kind: "entry"; readonly path: string; readonly type: FileSystemEntry["type"]; readonly depth: number; readonly state?: GitFileState }
+type PreviewInitial = {
+  readonly path: string
+  readonly version: number
+  readonly job: number
+  readonly request: number
+}
+
+type EntryRow = { readonly kind: "entry"; readonly path: string; readonly type: FileSystemEntry["type"]; readonly depth: number }
 type TreeRow = EntryRow | { readonly kind: "status"; readonly depth: number; readonly status: "loading" | "error" | "empty" }
 
 const isEntryRow = (row: TreeRow): row is EntryRow => row.kind === "entry"
@@ -43,10 +51,47 @@ const parentPath = (path: string) => {
 }
 
 function sortEntries(entries: FileSystemEntry[]) {
-  return [...entries].sort((left, right) => {
-    if (left.type !== right.type) return left.type === "directory" ? -1 : 1
-    return left.path.localeCompare(right.path, undefined, { numeric: true, sensitivity: "base" })
-  })
+  return entries
+    .map((entry) =>
+      entry.type === "directory" ? { ...entry, path: normalizeDirectoryPath(entry.path) } : entry,
+    )
+    .sort((left, right) => {
+      if (left.type !== right.type) return left.type === "directory" ? -1 : 1
+      return left.path.localeCompare(right.path, undefined, { numeric: true, sensitivity: "base" })
+    })
+}
+
+function sameEntries(left: readonly FileSystemEntry[], right: readonly FileSystemEntry[]) {
+  if (left.length !== right.length) return false
+  for (let index = 0; index < left.length; index++) {
+    if (left[index]!.path !== right[index]!.path || left[index]!.type !== right[index]!.type) return false
+  }
+  return true
+}
+
+function sameGitStates(left: ReadonlyMap<string, GitFileState>, right: ReadonlyMap<string, GitFileState>) {
+  if (left.size !== right.size) return false
+  for (const [path, state] of left) if (right.get(path) !== state) return false
+  return true
+}
+
+function sameDirectories(left: readonly string[] | undefined, right: readonly string[]) {
+  if (!left || left.length !== right.length) return false
+  return left.every((path, index) => path === right[index])
+}
+
+function normalizeDirectoryPath(path: string) {
+  return path === "/" ? path : path.replace(/\/+$/, "")
+}
+
+function isMissingMethod(error: unknown) {
+  return typeof error === "object" && error !== null && "type" in error && error.type === "rpc.method_not_found"
+}
+
+let watchSerial = 0
+function createWatchID() {
+  watchSerial++
+  return `jay-files-${Date.now().toString(36)}-${watchSerial.toString(36)}-${Math.random().toString(36).slice(2, 8)}`
 }
 
 function FilesPanel(props: {
@@ -58,6 +103,7 @@ function FilesPanel(props: {
 }) {
   const context = usePlugin()
   const theme = context.theme
+  const rpc = context.client.rpc(FilesRpc)
 
   const [expanded, setExpanded] = createSignal<string[]>([""])
   const [treeVersion, setTreeVersion] = createSignal(0)
@@ -84,7 +130,35 @@ function FilesPanel(props: {
   let treeRef: ScrollBoxRenderable | undefined
   let scope = 0
   let fileJob = 0
+  let previewJob = 0
+  let previewInitial: PreviewInitial | undefined
+  let previewDeferred = false
+  let gitJob = 0
   let lastKey: string | undefined
+  let disposed = false
+  let offInvalidated: (() => void) | undefined
+  let revealCursorAfterMount = false
+
+  // Watch lifecycle. Requests are serialized through pumpWatch; renewal only sends the lease key.
+  let watchID: string | undefined
+  let watchSessionID: string | undefined
+  let watchDirectory: string | undefined
+  let watchWatching = false
+  let watchUnsupported = false
+  let watchBusy = false
+  let watchDirty = false
+  let watchForce = false
+  let watchRenewQueued = false
+  let watchRenewTimer: ReturnType<typeof setTimeout> | undefined
+  let watchSentDirectories: readonly string[] | undefined
+  let watchSentPreview: string | null | undefined
+  let watchCatchUp = false
+
+  // Invalidation work coalesces here so a burst of events only fetches each directory once.
+  const pendingDirectories = new Set<string>()
+  let pendingGit = false
+  let pendingPreview = false
+  let refreshBusy = false
 
   // Opening Files should hand the keyboard to the tree so arrow keys work immediately.
   onMount(() => props.panel.focus())
@@ -99,12 +173,39 @@ function FilesPanel(props: {
     return dir ? context.ui.format.path(dir) : "No working directory"
   }
 
+  // Git decoration is read while rendering each row, not while building the row list.
+  // That keeps Git-only updates from replacing the rows (and their refs) in the tree.
+  const entryFg = (row: EntryRow) => {
+    if (row.type === "directory") return theme.text.action.primary.base
+    const state = gitStates().get(row.path)
+    if (state) return decorations[state].fg
+    return selectedFile() === row.path || cursorPath() === row.path ? theme.text.base : theme.text.muted
+  }
+
+  const entryBadge = (row: EntryRow) => {
+    if (row.type === "directory") return expanded().includes(row.path) ? "▾" : "▸"
+    const state = gitStates().get(row.path)
+    return state ? decorations[state].badge : "·"
+  }
+
+  // Root watch coverage is implicit; only expanded directories that are still visible are sent.
+  const visibleExpandedDirectories = () => {
+    const open = expanded()
+    if (open.length <= 1) return []
+    const visible = new Set(entries().filter((row) => row.type === "directory").map((row) => row.path))
+    return open.filter((path) => path !== "" && visible.has(path))
+  }
+
+  const watchedDirectories = () =>
+    visibleExpandedDirectories().map(normalizeDirectoryPath).slice(0, MAX_WATCH_DIRECTORIES)
+
+  const refreshDirectories = () => ["", ...visibleExpandedDirectories()]
+
   const rows = createMemo<TreeRow[]>(() => {
     treeVersion()
     if (!directory()) return []
 
     const open = new Set(expanded())
-    const states = gitStates()
     const output: TreeRow[] = []
 
     const walk = (dir: string, depth: number) => {
@@ -122,7 +223,7 @@ function FilesPanel(props: {
         return
       }
       for (const entry of entries) {
-        output.push({ kind: "entry", path: entry.path, type: entry.type, depth, state: states.get(entry.path) })
+        output.push({ kind: "entry", path: entry.path, type: entry.type, depth })
         if (entry.type === "directory" && open.has(entry.path)) walk(entry.path, depth + 1)
       }
     }
@@ -144,12 +245,6 @@ function FilesPanel(props: {
     const open = selectedFile()
     const preferred = open ? visible.find((row) => row.path === open) : undefined
     setCursorPath((preferred ?? visible[0]!).path)
-  })
-
-  createEffect(() => {
-    cursorPath()
-    rows()
-    ensureCursorVisible()
   })
 
   const previewPath = () => {
@@ -206,6 +301,388 @@ function FilesPanel(props: {
     return "Click a file, or use ↑/↓ and Enter"
   }
 
+  function toPreviewState(path: string, result: PreviewOutput): PreviewState {
+    if (result.kind === "error") return { kind: "error", path, message: result.message }
+    return { kind: "text", path, text: result.kind === "text" ? result.text : "" }
+  }
+
+  function samePreviewState(left: PreviewState, right: PreviewState) {
+    if (left.kind !== right.kind) return false
+    if (left.kind === "empty" || right.kind === "empty") return true
+    if (left.path !== right.path) return false
+    if (left.kind === "text" && right.kind === "text") return left.text === right.text
+    if (left.kind === "error" && right.kind === "error") return left.message === right.message
+    return false
+  }
+
+  function clearStaleExcerpt(path: string, dir: string) {
+    const saved = untrack(() => props.excerpt())
+    if (!saved) return
+    if (saved.sessionID === props.panel.sessionID && saved.directory === dir && saved.path === path) {
+      props.setExcerpt(undefined)
+    }
+  }
+
+  function stopWatchKey(sessionID: string, watchID: string, dir: string | undefined) {
+    try {
+      void context.client
+        .rpc(FilesRpc)
+        .stopWatch({ sessionID, watchID }, dir ? { location: { directory: dir } } : undefined)
+        .catch(() => {})
+    } catch {
+      // Older servers may not implement watch methods; browsing still works.
+    }
+  }
+
+  function resetWatch() {
+    if (watchRenewTimer !== undefined) {
+      clearTimeout(watchRenewTimer)
+      watchRenewTimer = undefined
+    }
+    const previous =
+      watchID !== undefined && watchSessionID !== undefined
+        ? { sessionID: watchSessionID, watchID, dir: watchDirectory }
+        : undefined
+    watchID = undefined
+    watchSessionID = undefined
+    watchDirectory = undefined
+    watchWatching = false
+    watchDirty = false
+    watchForce = false
+    watchRenewQueued = false
+    watchSentDirectories = undefined
+    watchSentPreview = undefined
+    watchCatchUp = false
+    pendingDirectories.clear()
+    pendingGit = false
+    pendingPreview = false
+    if (previous) stopWatchKey(previous.sessionID, previous.watchID, previous.dir)
+  }
+
+  function scheduleWatchRenewal() {
+    if (watchRenewTimer !== undefined) {
+      clearTimeout(watchRenewTimer)
+      watchRenewTimer = undefined
+    }
+    if (!watchWatching || disposed) return
+    watchRenewTimer = setTimeout(() => {
+      watchRenewTimer = undefined
+      if (disposed || !watchWatching) return
+      watchRenewQueued = true
+      void pumpWatch()
+    }, WATCH_RENEW_MS)
+  }
+
+  function queueWatchUpdate(force = false) {
+    if (disposed || !directory()) return
+    if (!force && watchUnsupported) return
+    if (force) watchUnsupported = false
+    watchForce = watchForce || force
+    watchDirty = true
+    void pumpWatch()
+  }
+
+  async function sendWatch(full: boolean) {
+    const dir = directory()
+    const sessionID = watchSessionID
+    const id = watchID
+    if (disposed || !dir || !sessionID || !id) return
+
+    const version = scope
+    const directories = watchedDirectories()
+    const previewPath = selectedFile()
+    const preview = previewPath ?? null
+    const force = watchForce
+    watchForce = false
+
+    if (!full && !watchWatching) return
+    if (full && watchWatching && !force && sameDirectories(watchSentDirectories, directories) && watchSentPreview === preview) {
+      return
+    }
+
+    try {
+      const result = (full
+        ? await context.client.rpc(FilesRpc).setWatch(
+            {
+              sessionID,
+              watchID: id,
+              directories,
+              ...(previewPath !== undefined ? { previewPath } : {}),
+            },
+            { location: { directory: dir } },
+          )
+        : await context.client.rpc(FilesRpc).setWatch({ sessionID, watchID: id }, { location: { directory: dir } })) as WatchStatus
+
+      if (disposed || version !== scope || id !== watchID) {
+        // The scope changed while this request was in flight. Undo a late registration.
+        if (result.watching) stopWatchKey(sessionID, id, dir)
+        return
+      }
+
+      watchWatching = result.watching
+      if (!result.watching) {
+        if (watchRenewTimer !== undefined) {
+          clearTimeout(watchRenewTimer)
+          watchRenewTimer = undefined
+        }
+        if (!full) {
+          // The lease expired while the panel was suspended. Re-register once and catch up.
+          watchCatchUp = true
+          watchForce = true
+          watchDirty = true
+          return
+        }
+        if (watchCatchUp && force) {
+          watchCatchUp = false
+          catchUp()
+        }
+        return
+      }
+
+      if (full) {
+        const previous = watchSentDirectories
+        const previousPreview = watchSentPreview
+        watchSentDirectories = directories
+        watchSentPreview = preview
+        watchRenewQueued = false
+        scheduleWatchRenewal()
+        if (watchCatchUp && force) {
+          watchCatchUp = false
+          catchUp()
+        } else if (previous) {
+          const added = directories.filter((path) => !previous.includes(path))
+          if (added.length > 0) queueRefresh(added, true, false)
+          // A preview that was not watched before registration may have changed during the gap.
+          if (preview !== null && previousPreview !== preview) queueRefresh(undefined, false, true)
+        } else if (!watchCatchUp) {
+          // A watch that only became available later is still the first live registration.
+          catchUp()
+        }
+      } else {
+        scheduleWatchRenewal()
+      }
+    } catch (error) {
+      if (disposed || version !== scope || id !== watchID) {
+        stopWatchKey(sessionID, id, dir)
+        return
+      }
+      if (!full && !isMissingMethod(error)) {
+        // The server lease can outlive one failed renewal; keep it and try again next interval.
+        scheduleWatchRenewal()
+        return
+      }
+      watchWatching = false
+      if (watchRenewTimer !== undefined) {
+        clearTimeout(watchRenewTimer)
+        watchRenewTimer = undefined
+      }
+      // Best effort: the request may have reached the server even though its reply failed.
+      stopWatchKey(sessionID, id, dir)
+      if (isMissingMethod(error)) watchUnsupported = true
+      // A watch is an enhancement. Initial snapshot reads still leave the panel usable.
+      if (watchCatchUp && force) {
+        watchCatchUp = false
+        catchUp()
+      }
+    }
+  }
+
+  async function pumpWatch() {
+    if (disposed || watchBusy) return
+    watchBusy = true
+    try {
+      while (!disposed) {
+        if (watchDirty) {
+          watchDirty = false
+          await sendWatch(true)
+          continue
+        }
+        if (watchRenewQueued) {
+          watchRenewQueued = false
+          if (watchWatching) await sendWatch(false)
+          continue
+        }
+        break
+      }
+    } finally {
+      watchBusy = false
+      if (!disposed && (watchDirty || watchRenewQueued)) void pumpWatch()
+    }
+  }
+
+  function catchUp() {
+    queueRefresh(refreshDirectories(), true, selectedFile() !== undefined)
+  }
+
+  function queueRefresh(directories?: Iterable<string>, git = false, previewChanged = false) {
+    if (disposed) return
+    if (directories) for (const path of directories) pendingDirectories.add(path)
+    if (git) pendingGit = true
+    if (previewChanged) pendingPreview = true
+    void pumpRefresh()
+  }
+
+  async function refreshDirectory(path: string, dir: string, version: number) {
+    if (loading.has(path)) return
+    try {
+      const result = await context.client.file.list({ location: { directory: dir }, path: path || undefined })
+      if (disposed || version !== scope) return
+      const next = sortEntries(result.data)
+      const previous = listings.get(path)
+      failed.delete(path)
+      listings.set(path, next)
+      if (!previous || !sameEntries(previous, next)) {
+        bumpTree()
+        queueWatchUpdate(false)
+      }
+    } catch {
+      if (disposed || version !== scope) return
+      if (!listings.has(path)) {
+        failed.add(path)
+        bumpTree()
+        queueWatchUpdate(false)
+      }
+      // Keep a previously loaded listing on a transient failure instead of blanking the tree.
+    }
+  }
+
+  async function refreshGit(version: number) {
+    const dir = directory()
+    if (!dir) return
+    const job = ++gitJob
+    try {
+      const result = (await context.client
+        .rpc(FilesRpc)
+        .gitStatus({ sessionID: props.panel.sessionID }, { location: { directory: dir } })) as GitStatusOutput
+      if (disposed || version !== scope || job !== gitJob) return
+      const next = new Map(result.files.map(({ path, state }) => [path, state] as const))
+      if (sameGitStates(gitStates(), next)) return
+      setGitStates(next)
+    } catch {
+      // Optional decoration must not prevent browsing or live refresh.
+    }
+  }
+
+  async function refreshPreview(version: number) {
+    const dir = directory()
+    const path = selectedFile()
+    if (!dir || !path) return
+    if (previewInitial?.path === path) {
+      // The open request owns this preview result. Run one coalesced refresh after it settles.
+      previewDeferred = true
+      return
+    }
+    const job = fileJob
+    const request = ++previewJob
+    try {
+      const result = (await context.client.rpc(FilesRpc).preview(
+        { sessionID: props.panel.sessionID, directory: dir, path },
+        { location: { directory: dir } },
+      )) as PreviewOutput
+      if (disposed || version !== scope || job !== fileJob || request !== previewJob || selectedFile() !== path) return
+      const next = toPreviewState(path, result)
+      if (samePreviewState(preview(), next)) return
+      // A background refresh must not flash a spinner or replace the selection.
+      setPreview(next)
+      clearStaleExcerpt(path, dir)
+    } catch {
+      // Keep the current preview on transport errors; the server reports deletion as a result.
+    }
+  }
+
+  async function pumpRefresh() {
+    if (refreshBusy || disposed) return
+    refreshBusy = true
+    try {
+      while (!disposed) {
+        const version = scope
+        const dir = directory()
+        if (!dir) {
+          pendingDirectories.clear()
+          pendingGit = false
+          pendingPreview = false
+          break
+        }
+        const ready: string[] = []
+        for (const path of pendingDirectories) if (!loading.has(path)) ready.push(path)
+        const git = pendingGit
+        const previewChanged = pendingPreview
+        if (ready.length === 0 && !git && !previewChanged) break
+        for (const path of ready) pendingDirectories.delete(path)
+        if (git) pendingGit = false
+        if (previewChanged) pendingPreview = false
+
+        const jobs: Promise<unknown>[] = ready.map((path) => refreshDirectory(path, dir, version))
+        if (git) jobs.push(refreshGit(version))
+        if (previewChanged) jobs.push(refreshPreview(version))
+        await Promise.all(jobs)
+        if (version !== scope) break
+      }
+    } finally {
+      refreshBusy = false
+      if (!disposed && (pendingDirectories.size > 0 || pendingGit || pendingPreview)) {
+        let blocked = false
+        for (const path of pendingDirectories) if (loading.has(path)) blocked = true
+        if (!blocked || pendingGit || pendingPreview) void pumpRefresh()
+      }
+    }
+  }
+
+  function subscribeInvalidations() {
+    // A shared event stream ends every subscriber when it disconnects. RPC events.on
+    // does not reconnect on its own, so reattach before re-registering the watch.
+    offInvalidated?.()
+    offInvalidated = undefined
+    offInvalidated = rpc.events.on("invalidated", onInvalidated)
+  }
+
+  function onInvalidated(event: { readonly data: unknown; readonly location: { readonly directory: string } }) {
+    if (disposed) return
+    const dir = directory()
+    const id = watchID
+    if (!dir || !id) return
+    const data = event.data as WatchInvalidation
+    if (data.watchID !== id) return
+    if (
+      !event.location ||
+      normalizeDirectoryPath(event.location.directory) !== normalizeDirectoryPath(dir)
+    ) {
+      return
+    }
+
+    const watched = new Set(["", ...watchedDirectories()])
+    const directories = data.directories
+      .map(normalizeDirectoryPath)
+      .filter((path, index, all) => watched.has(path) && all.indexOf(path) === index)
+    const previewChanged = data.preview && selectedFile() !== undefined
+    if (directories.length > 0 || data.git || previewChanged) {
+      queueRefresh(directories, data.git, previewChanged)
+    }
+  }
+
+  function onServerConnected() {
+    if (disposed) return
+    subscribeInvalidations()
+    watchUnsupported = false
+    // The old lease may have expired while disconnected. Register first, then catch up
+    // again so changes during the immediate fallback read are not missed.
+    watchCatchUp = true
+    queueWatchUpdate(true)
+    const dir = directory()
+    if (dir) queueRefresh(refreshDirectories(), true, selectedFile() !== undefined)
+  }
+
+  function manualRefresh() {
+    if (disposed || !directory()) return
+    // F5 also repairs an event stream that died without a reconnect notice.
+    subscribeInvalidations()
+    watchUnsupported = false
+    if (!watchWatching) watchCatchUp = true
+    queueWatchUpdate(true)
+    // Keep the immediate snapshot, including on servers without watch support.
+    queueRefresh(refreshDirectories(), true, selectedFile() !== undefined)
+  }
+
   function loadDirectory(path: string, dir: string, version: number) {
     if (listings.has(path) || loading.has(path)) return
     loading.add(path)
@@ -224,12 +701,20 @@ function FilesPanel(props: {
         if (version !== scope) return
         loading.delete(path)
         bumpTree()
+        queueWatchUpdate(false)
+        void pumpRefresh()
       })
   }
 
   function applyScope(sessionID: string, dir: string | undefined) {
     scope++
     fileJob++
+    previewJob++
+    previewInitial = undefined
+    previewDeferred = false
+    revealCursorAfterMount = false
+    gitJob++
+    resetWatch()
     listings.clear()
     loading.clear()
     failed.clear()
@@ -245,13 +730,15 @@ function FilesPanel(props: {
     }
     setGitStates(new Map())
     if (dir) {
+      // Register the watch first so the initial listing and Git reads are followed by a
+      // catch-up pass, closing the gap between startup reads and live registration.
+      watchID = createWatchID()
+      watchSessionID = sessionID
+      watchDirectory = dir
+      watchCatchUp = true
+      queueWatchUpdate(true)
       loadDirectory("", dir, scope)
-      const version = scope
-      void context.client.rpc(FilesRpc).gitStatus({ sessionID }, { location: { directory: dir } }).then((result) => {
-        if (scope !== version) return
-        const { files } = result as GitStatusOutput
-        setGitStates(new Map(files.map(({ path, state }) => [path, state])))
-      }).catch(() => {}) // Optional decoration must not prevent browsing.
+      void refreshGit(scope)
     }
   }
 
@@ -269,9 +756,11 @@ function FilesPanel(props: {
     if (!dir) return
     if (expanded().includes(path)) {
       setExpanded(expanded().filter((value) => value !== path))
+      queueWatchUpdate(false)
       return
     }
     setExpanded([...expanded(), path])
+    queueWatchUpdate(false)
     if (!listings.has(path) && !loading.has(path)) loadDirectory(path, dir, scope)
   }
 
@@ -280,27 +769,39 @@ function FilesPanel(props: {
     if (!dir) return
     if (selectedFile() === path && preview().kind !== "error") return
 
-    const version = scope
     const job = ++fileJob
+    const request = ++previewJob
+    const initial: PreviewInitial = { path, version: scope, job, request }
+    previewInitial = initial
+    previewDeferred = false
     setSelectedFile(path)
+    queueWatchUpdate(false)
     props.setExcerpt(undefined)
     props.setNotice(undefined)
     setPreview({ kind: "loading", path })
 
+    let result: PreviewOutput | undefined
     try {
-      const result = (await context.client.rpc(FilesRpc).preview(
+      result = (await context.client.rpc(FilesRpc).preview(
         { sessionID: props.panel.sessionID, directory: dir, path },
         { location: { directory: dir } },
       )) as PreviewOutput
-      if (job !== fileJob || version !== scope) return
-      if (result.kind === "error") {
-        setPreview({ kind: "error", path, message: result.message })
-        return
-      }
-      setPreview({ kind: "text", path, text: result.kind === "text" ? result.text : "" })
     } catch {
-      if (job !== fileJob || version !== scope) return
-      setPreview({ kind: "error", path, message: "Preview unavailable." })
+      // Report the transport failure as an unavailable initial result below.
+    }
+
+    if (previewInitial !== initial) return
+    previewInitial = undefined
+    if (initial.version !== scope || initial.job !== fileJob || initial.request !== previewJob) {
+      previewDeferred = false
+      return
+    }
+
+    setPreview(result ? toPreviewState(path, result) : { kind: "error", path, message: "Preview unavailable." })
+    if (previewDeferred) {
+      // The initial result lands first; the deferred invalidation then catches up in place.
+      previewDeferred = false
+      void refreshPreview(initial.version)
     }
   }
 
@@ -363,7 +864,13 @@ function FilesPanel(props: {
 
   function closePreview() {
     fileJob++
+    previewJob++
+    previewInitial = undefined
+    previewDeferred = false
+    // The narrow preview replaces the tree, so the returning tree needs one reveal.
+    revealCursorAfterMount = !wide()
     setSelectedFile(undefined)
+    queueWatchUpdate(false)
     setPreview({ kind: "empty" })
     props.panel.focus()
   }
@@ -427,12 +934,24 @@ function FilesPanel(props: {
   // OpenCode intercepts Escape to clear highlights before its keymap dispatches it.
   context.renderer.keyInput.prependListener("keypress", onEscape)
   context.renderer.keyInput.prependListener("keypress", onNavigate)
+  subscribeInvalidations()
+  const offConnected = context.data.on("server.connected", onServerConnected)
   onCleanup(() => {
+    disposed = true
     scope++
     context.renderer.off("selection", onSelection)
     context.renderer.keyInput.off("keypress", onEscape)
     context.renderer.keyInput.off("keypress", onNavigate)
+    offInvalidated?.()
+    offInvalidated = undefined
+    offConnected()
     fileJob++
+    previewJob++
+    previewInitial = undefined
+    previewDeferred = false
+    revealCursorAfterMount = false
+    gitJob++
+    resetWatch()
     previewRef = undefined
     treeRef = undefined
     rowRefs.clear()
@@ -486,6 +1005,13 @@ function FilesPanel(props: {
     if (key.ctrl || key.shift || key.meta || key.option || key.super || key.hyper) return
     if (!props.panel.focused || context.keymap.mode.current() !== "base") return
     if (!directory()) return
+
+    if (key.name === "f5") {
+      key.preventDefault()
+      key.stopPropagation()
+      manualRefresh()
+      return
+    }
 
     // In a narrow panel the preview replaces the tree; Left returns to the tree.
     if (!wide() && selectedFile() !== undefined) {
@@ -600,7 +1126,10 @@ function FilesPanel(props: {
                   ref={(element) => {
                     if (!element) return
                     rowRefs.set(row.path, element)
-                    if (row.path === cursorPath()) ensureCursorVisible()
+                    if (revealCursorAfterMount && row.path === cursorPath()) {
+                      revealCursorAfterMount = false
+                      ensureCursorVisible()
+                    }
                   }}
                   height={1}
                   flexShrink={0}
@@ -632,26 +1161,14 @@ function FilesPanel(props: {
                     height={1}
                     wrapMode="none"
                     truncate
-                    fg={
-                      row.type === "directory"
-                        ? theme.text.action.primary.base
-                        : row.state
-                          ? decorations[row.state].fg
-                          : selectedFile() === row.path || cursorPath() === row.path
-                            ? theme.text.base
-                            : theme.text.muted
-                    }
+                    fg={entryFg(row)}
                     attributes={
                       row.type === "directory" || selectedFile() === row.path || cursorPath() === row.path
                         ? TextAttributes.BOLD
                         : 0
                     }
                   >
-                    {`${" ".repeat(row.depth * 2)}${
-                      row.type === "directory"
-                        ? (expanded().includes(row.path) ? "▾" : "▸")
-                        : row.state ? decorations[row.state].badge : "·"
-                    } ${baseName(row.path)}`}
+                    {`${" ".repeat(row.depth * 2)}${entryBadge(row)} ${baseName(row.path)}`}
                   </text>
                 </box>
               )
@@ -867,6 +1384,11 @@ function FilesPanel(props: {
         <Show when={props.excerpt()}>
           <text selectable={false} flexShrink={0} fg={theme.text.action.primary.base}>
             /explain
+          </text>
+        </Show>
+        <Show when={directory() && !props.excerpt() && props.panel.width >= REFRESH_HINT_MIN_WIDTH}>
+          <text selectable={false} flexShrink={0} fg={theme.text.faint} marginLeft={1}>
+            F5 refresh
           </text>
         </Show>
       </box>

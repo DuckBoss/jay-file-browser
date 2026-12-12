@@ -4,7 +4,7 @@ A read-only file browser for the OpenCode terminal UI. Press **Ctrl+B** in the i
 
 ## Install from a checkout
 
-Tested with OpenCode v2.5.1. Previews require a Linux OpenCode server with `/proc/self/fd` available. Use a terminal with mouse support to click through the tree or highlight text for `/explain`.
+Tested with OpenCode v2.5.1. Previews and live updates require a Linux OpenCode server with `/proc/self/fd` available. Use a terminal with mouse support to click through the tree or highlight text for `/explain`.
 
 Clone this repository on the machine running the OpenCode server. Add the checkout's absolute path to `plugins` in `~/.config/opencode/opencode.jsonc` (or `$XDG_CONFIG_HOME/opencode/opencode.jsonc` if set). If you already have an `opencode.json` or `opencode.jsonc`, add the entry there and keep your other settings.
 
@@ -28,15 +28,22 @@ This entry loads both the server and terminal parts. No `cli.json` entry is need
 | **→** | Expand a folder or move to its first child |
 | **←** | Collapse a folder or move to its parent; return from the preview in a narrow panel |
 | **Enter / Space** | Toggle a folder or preview a file |
+| **F5** | Refresh the open tree, Git status, and file preview |
 | **Esc** | Close Files and return to chat |
 
 Previews are limited to regular UTF-8 text files up to 128 KiB. Symlinks that resolve outside the session's working directory are not previewed.
 
 Previewing does not call a model. `/explain` needs a selected model and sends the highlighted text (up to 32 KiB) and its relative path to that model's provider only after you confirm. It does not send the rest of the file or chat history, and it does not enable tools. Avoid sending sensitive text to a provider you don't trust.
 
+### Live updates
+
+While Files is open, the Linux server watches the session directory, up to 64 expanded folders, the preview's parent folder, and Git metadata. Edits by agents or other tools in that checkout update the browser without periodic file or Git scans. Expanding a folder catches up with changes made while it was collapsed.
+
+Press **F5** with Files focused to refresh manually if the filesystem misses notifications or doesn't support watching. The tree shows files from the session's checkout, not other worktrees.
+
 ### Git status in the tree
 
-When Git is available on the server, `/files` takes a status snapshot for the session directory. Changed filenames use theme colors and a badge:
+When Git is available on the server, Files updates status badges as it detects changes in the session checkout. Changed filenames use theme colors and a badge:
 
 | Badge | Meaning |
 | --- | --- |
@@ -46,4 +53,8 @@ When Git is available on the server, `/files` takes a status snapshot for the se
 | `?` | Untracked file |
 | `!` | Unresolved merge conflict |
 
-Reopen `/files` after staging or editing to refresh the colors. Clean files and files outside a Git checkout retain their normal appearance. Deleted files have no row in the working-directory tree.
+Clean files and files outside a Git checkout retain their normal appearance. Deleted files have no row in the working-directory tree.
+
+## Tests
+
+On Linux with Git and Bun, run `bun install` and `bun test`. The tests use temporary directories to check atomic saves, Git index and ref updates, and watch cleanup.

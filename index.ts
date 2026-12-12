@@ -4,7 +4,8 @@ import { open, readlink, realpath, type FileHandle } from "node:fs/promises"
 import { isAbsolute, relative, resolve, sep } from "node:path"
 import { promisify } from "node:util"
 import { Plugin } from "@opencode/plugin"
-import { FilesRpc, MAX_EXCERPT_BYTES, MAX_PREVIEW_BYTES, type ExplainInput, type GitFileState, type GitStatusOutput, type PreviewInput, type PreviewOutput } from "./rpc.js"
+import { FilesRpc, MAX_EXCERPT_BYTES, MAX_PREVIEW_BYTES, type ExplainInput, type GitFileState, type GitStatusOutput, type PreviewInput, type PreviewOutput, type SetWatchInput, type WatchInvalidation, type WatchKey, type WatchStatus } from "./rpc.js"
+import { createWatchManager } from "./watch.js"
 
 // Linux O_PATH pins the object without opening it for I/O (including devices).
 const O_PATH = 1 << 21
@@ -38,7 +39,25 @@ const binary = (message: string): PreviewOutput => ({
 export default Plugin.define({
   id: "local.jay-file-browser.server",
   async setup(ctx) {
+    let emitInvalidation: ((event: WatchInvalidation) => Promise<void>) | undefined
+    const watches = createWatchManager({
+      expectedDirectory: ctx.location.directory,
+      getSession: async (sessionID) => {
+        const session = await ctx.session.get({ sessionID })
+        return { location: { directory: session.location.directory } }
+      },
+      emit: async (event) => {
+        await emitInvalidation?.(event)
+      },
+    })
     const registration = await ctx.rpc.register(FilesRpc, {
+      setWatch: async (rawInput): Promise<WatchStatus> => {
+        return watches.setWatch(rawInput as SetWatchInput)
+      },
+      stopWatch: async (rawInput) => {
+        await watches.stopWatch(rawInput as WatchKey)
+        return {}
+      },
       gitStatus: async (rawInput, { signal }): Promise<GitStatusOutput> => {
         const { sessionID } = rawInput as { sessionID: string }
         const session = await ctx.session.get({ sessionID })
@@ -184,7 +203,13 @@ export default Plugin.define({
         return ctx.experimental.generate.text({ model, prompt }, { signal })
       },
     })
+    emitInvalidation = async (event) => {
+      await registration.events.emit("invalidated", event)
+    }
 
-    return registration.dispose
+    return async () => {
+      await watches.dispose()
+      await registration.dispose()
+    }
   },
 })
