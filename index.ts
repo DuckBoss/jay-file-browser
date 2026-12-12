@@ -37,7 +37,7 @@ const binary = (message: string): PreviewOutput => ({
 })
 
 export default Plugin.define({
-  id: "local.jay-file-browser.server",
+  id: "jay-file-browser",
   async setup(ctx) {
     let emitInvalidation: ((event: WatchInvalidation) => Promise<void>) | undefined
     const watches = createWatchManager({
