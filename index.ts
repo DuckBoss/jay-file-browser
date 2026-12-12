@@ -17,7 +17,7 @@ const binary = (message: string): PreviewOutput => ({
 })
 
 export default Plugin.define({
-  id: "local.session-files.server",
+  id: "local.jay-file-browser.server",
   async setup(ctx) {
     const registration = await ctx.rpc.register(PreviewRpc, {
       preview: async (rawInput) => {

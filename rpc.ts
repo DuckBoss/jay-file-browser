@@ -18,7 +18,7 @@ export type PreviewOutput =
     }
 
 export const PreviewRpc = Rpc.define({
-  id: "session-files",
+  id: "jay-file-browser",
   methods: {
     preview: {
       input: {

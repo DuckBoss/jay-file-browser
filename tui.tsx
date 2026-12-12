@@ -5,7 +5,7 @@ import { TextAttributes, type KeyEvent, type MouseEvent as TuiMouseEvent, type T
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js"
 import { PreviewRpc, type PreviewOutput } from "./rpc.js"
 
-const PANEL_NAME = "local.session-files"
+const PANEL_NAME = "local.jay-file-browser"
 const MAX_EXCERPT_BYTES = 32 * 1024
 const TOAST_DURATION = 3000
 const TREE_WIDTH = 30
@@ -627,7 +627,7 @@ function FilesPanel(props: {
 }
 
 export default Plugin.define({
-  id: "local.session-files",
+  id: "local.jay-file-browser",
   setup(context) {
     const [excerpt, setExcerpt] = createSignal<Excerpt | undefined>()
     const [notice, setNotice] = createSignal<string | undefined>()
@@ -652,7 +652,7 @@ export default Plugin.define({
       mode: "global",
       commands: [
         {
-          id: "local.session-files.open",
+          id: "local.jay-file-browser.open",
           title: "Browse session files",
           description: "Preview files in this session's working directory.",
           group: "Session",
@@ -670,7 +670,7 @@ export default Plugin.define({
           },
         },
         {
-          id: "local.session-files.explain",
+          id: "local.jay-file-browser.explain",
           title: "Explain selected preview text",
           description: "Send the highlighted file preview excerpt to the model for an explanation.",
           group: "Session",
