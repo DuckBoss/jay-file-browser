@@ -95,6 +95,26 @@ linuxTest("releases pinned directory handles after concurrent setup of one watch
   })
 }, 10_000)
 
+linuxTest("starts watching Git when the open session directory becomes a checkout", async () => {
+  await fixture(async (root, watches, change) => {
+    const dir = join(root, "src")
+    const file = join(dir, "main.ts")
+    await mkdir(dir)
+    await writeFile(file, "old content\n")
+    expect((await watches.setWatch({ ...key, directories: ["src"] })).live).toBe(true)
+
+    const inSrc = (event: WatchInvalidation) => event.directories.includes("src")
+    const beforeGit = await change(() => writeFile(file, "original\n"), inSrc)
+    expect(beforeGit.git).toBe(false)
+
+    await change(() => git(root, "init", "-q", "--initial-branch=main"), (event) => event.git)
+    await change(() => git(root, "add", "src/main.ts"), (event) => event.git && event.directories.length === 0)
+
+    const afterGit = await change(() => writeFile(file, "updated\n"), inSrc)
+    expect(afterGit.git).toBe(true)
+  })
+}, 15_000)
+
 for (const source of ["index", "active ref"] as const) {
   linuxTest(`invalidates Git status when only the ${source} changes`, async () => {
     await fixture(async (root, watches, change) => {

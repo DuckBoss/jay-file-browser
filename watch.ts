@@ -137,6 +137,7 @@ type Lease = {
   readonly lockChecks: Map<MetaRule, LockCheck>
   git?: GitState
   gitCheckedAt: number
+  gitDiscoveryPending?: boolean
   tail: Promise<void>
 }
 
@@ -603,14 +604,17 @@ export function createWatchManager(options: WatchManagerOptions): WatchManager {
 
   function handleTreeEvent(lease: Lease, dirtied: string, eventType: string, filename: unknown) {
     if (lease.closed) return
+    const name = decodeEventName(filename)
+    const gitMarkerChanged = !lease.git && dirtied === "" && name === ".git"
+    if (gitMarkerChanged) lease.gitDiscoveryPending = true
     if (lease.reportDirectories.has(dirtied)) lease.pending.directories.add(dirtied)
     if (lease.git) lease.pending.git = true
-    if (lease.preview && previewMatches(lease.preview, dirtied, decodeEventName(filename))) {
+    if (lease.preview && previewMatches(lease.preview, dirtied, name)) {
       lease.pending.preview = true
     }
     lease.pending.since ||= Date.now()
     scheduleFlush(lease)
-    if (eventType === "rename") scheduleVerify(lease)
+    if (eventType === "rename" || gitMarkerChanged) scheduleVerify(lease)
   }
 
   function handleTreeWatchError(lease: Lease, relativePath: string) {
@@ -658,6 +662,15 @@ export function createWatchManager(options: WatchManagerOptions): WatchManager {
           if (lease.watchers.has(relativePath)) continue
           const watching = await createTreeWatch(lease, relativePath)
           if (watching) lease.watchers.set(relativePath, watching)
+        }
+        if (lease.gitDiscoveryPending) {
+          lease.gitDiscoveryPending = false
+          // The .git entry appeared or changed after a previous discovery miss.
+          if (!lease.git) await ensureGit(lease, true)
+          if (lease.git && !lease.closed) {
+            lease.pending.git = true
+            scheduleFlush(lease)
+          }
         }
       })
     }, VERIFY_DELAY_MS)
@@ -707,13 +720,13 @@ export function createWatchManager(options: WatchManagerOptions): WatchManager {
     await ensureGit(lease)
   }
 
-  async function ensureGit(lease: Lease) {
+  async function ensureGit(lease: Lease, force = false) {
     if (lease.closed) return
     if (lease.git) {
       await reconcileMetadata(lease)
       return
     }
-    if (Date.now() - lease.gitCheckedAt < GIT_METADATA_RETRY_MS) return
+    if (!force && Date.now() - lease.gitCheckedAt < GIT_METADATA_RETRY_MS) return
     lease.gitCheckedAt = Date.now()
     const git = await resolveGit(lease.root)
     if (lease.closed || disposed || !git || leases.get(lease.key) !== lease) return
