@@ -1,6 +1,6 @@
 # Jay File Browser
 
-A read-only file browser for the OpenCode terminal UI. Use `/files` to browse the active session's working directory, then `/explain` to get an explanation of just the text you highlight.
+A read-only file browser for the OpenCode terminal UI. Press **Ctrl+B** in the idle composer or run `/files` to browse the active session's working directory, then use `/explain` to get an explanation of just the text you highlight.
 
 ## Install from a checkout
 
@@ -18,7 +18,7 @@ This entry loads both the server and terminal parts. No `cli.json` entry is need
 
 ## Use
 
-1. Open a session and run `/files` from the composer. Click a folder or file, or use the keys below. Supported file types are syntax-highlighted using the active theme; files without an available grammar are shown as plain text.
+1. Press **Ctrl+B** in the idle composer or run `/files`. During an active run, **Ctrl+B** keeps OpenCode's shortcut for backgrounding blocking tools. Click a folder or file, or use the keys below. Supported file types are syntax-highlighted using the active theme; files without an available grammar are shown as plain text.
 2. Drag over the text you want explained. Click **Chat** or press **Esc** with the Files panel focused to return to the composer.
 3. Run `/explain`. Check the destination model and relative file path, then confirm. The reply appears in a dialog, not in your chat transcript.
 

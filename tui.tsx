@@ -898,6 +898,9 @@ export default Plugin.define({
 
     context.keymap.layer(() => ({
       mode: "global",
+      // Ctrl+B is also the composer's move-left and the running-session background shortcut.
+      // This layer outranks the focused editor so the shortcut opens Files from the prompt.
+      priority: 1,
       commands: [
         {
           id: "local.jay-file-browser.open",
@@ -906,7 +909,16 @@ export default Plugin.define({
           group: "Session",
           palette: true,
           slash: { name: "files" },
-          run: () => {
+          bind: "ctrl+b",
+          run: (_input, event) => {
+            // Let dialogs and the shell composer keep Ctrl+B; only open Files from normal prompt focus.
+            if (context.keymap.mode.current() !== "base") return false
+            if (context.renderer.currentFocusedEditor?.traits.status === "SHELL") return false
+            // Keep the native Ctrl+B background action while a session is running. Slash and palette
+            // invocations have no key event, so /files still opens during a run.
+            const route = context.ui.router.current()
+            if (event && route.type === "session" && context.data.session.status(route.sessionID) === "running") return false
+            if (context.ui.panel.current()?.name === PANEL_NAME) return
             if (!context.ui.panel.open(PANEL_NAME)) {
               context.ui.toast.show({
                 title: "Files",
