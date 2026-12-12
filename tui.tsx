@@ -1,7 +1,7 @@
 import type { FileSystemEntry } from "@opencode/client"
 import { Plugin, usePlugin } from "@opencode/plugin/tui"
 import type { PanelInput } from "@opencode/plugin/tui/context"
-import { TextAttributes, type KeyEvent, type MouseEvent as TuiMouseEvent, type TextRenderable } from "@opentui/core"
+import { pathToFiletype, SyntaxStyle, TextAttributes, type CodeRenderable, type KeyEvent, type MouseEvent as TuiMouseEvent } from "@opentui/core"
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js"
 import { FilesRpc, MAX_EXCERPT_BYTES, type PreviewOutput } from "./rpc.js"
 
@@ -61,7 +61,7 @@ function FilesPanel(props: {
   const loading = new Set<string>()
   const failed = new Set<string>()
 
-  let previewRef: TextRenderable | undefined
+  let previewRef: CodeRenderable | undefined
   let scope = 0
   let fileJob = 0
   let lastKey: string | undefined
@@ -116,6 +116,33 @@ function FilesPanel(props: {
     const state = preview()
     return state.kind === "text" ? state.text : ""
   }
+
+  const syntaxStyle = createMemo(() => {
+    const renderer = context.renderer
+    const { syntax, markdown, text } = context.theme
+    const rules = Object.fromEntries(Object.entries(syntax).map(([token, fg]) => [token, { fg }]))
+    const style = SyntaxStyle.fromStyles({
+      ...rules,
+      default: { fg: text.base },
+      "markup.heading": { fg: markdown.heading, bold: true },
+      "markup.heading.1": { fg: markdown.heading, bold: true },
+      "markup.heading.2": { fg: markdown.heading, bold: true },
+      "markup.heading.3": { fg: markdown.heading, bold: true },
+      "markup.heading.4": { fg: markdown.heading, bold: true },
+      "markup.heading.5": { fg: markdown.heading, bold: true },
+      "markup.heading.6": { fg: markdown.heading, bold: true },
+      "markup.link": { fg: markdown.link },
+      "markup.link.url": { fg: markdown.link },
+      "markup.raw": { fg: markdown.code },
+      "markup.raw.block": { fg: markdown.code },
+      "markup.list": { fg: markdown.listItem },
+      "markup.quote": { fg: markdown.blockQuote },
+      "markup.emphasis": { fg: markdown.emphasis, italic: true },
+      "markup.strong": { fg: markdown.strong, bold: true },
+    }, renderer.nativeScene)
+    onCleanup(() => void renderer.idle().then(() => style.destroy()))
+    return style
+  })
 
   const previewMessage = () => {
     const state = preview()
@@ -511,18 +538,20 @@ function FilesPanel(props: {
               }}
             >
               <box width="100%" padding={1}>
-                <text
+                <code
                   ref={(element) => {
                     previewRef = element
                   }}
+                  content={previewText()}
+                  filetype={pathToFiletype(previewPath())}
+                  syntaxStyle={syntaxStyle()}
+                  conceal={false}
                   selectable
                   fg={theme.text.base}
                   wrapMode="char"
                   selectionBg={theme.background.selection}
                   selectionFg={theme.text.selection}
-                >
-                  {previewText()}
-                </text>
+                />
               </box>
             </scrollbox>
           </Show>
