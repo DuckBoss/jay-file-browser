@@ -1,8 +1,8 @@
 import type { FileSystemEntry } from "@opencode/client"
 import { Plugin, usePlugin } from "@opencode/plugin/tui"
 import type { PanelInput } from "@opencode/plugin/tui/context"
-import { pathToFiletype, SyntaxStyle, TextAttributes, type CodeRenderable, type KeyEvent, type MouseEvent as TuiMouseEvent } from "@opentui/core"
-import { For, Show, createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js"
+import { pathToFiletype, SyntaxStyle, TextAttributes, type BoxRenderable, type CodeRenderable, type KeyEvent, type MouseEvent as TuiMouseEvent, type ScrollBoxRenderable } from "@opentui/core"
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, untrack } from "solid-js"
 import { FilesRpc, MAX_EXCERPT_BYTES, type GitFileState, type GitStatusOutput, type PreviewOutput } from "./rpc.js"
 
 const PANEL_NAME = "local.jay-file-browser"
@@ -24,13 +24,22 @@ type PreviewState =
   | { readonly kind: "text"; readonly path: string; readonly text: string }
   | { readonly kind: "error"; readonly path: string; readonly message: string }
 
-type TreeRow =
-  | { readonly kind: "entry"; readonly path: string; readonly type: FileSystemEntry["type"]; readonly depth: number; readonly state?: GitFileState }
-  | { readonly kind: "status"; readonly depth: number; readonly status: "loading" | "error" | "empty" }
+type EntryRow = { readonly kind: "entry"; readonly path: string; readonly type: FileSystemEntry["type"]; readonly depth: number; readonly state?: GitFileState }
+type TreeRow = EntryRow | { readonly kind: "status"; readonly depth: number; readonly status: "loading" | "error" | "empty" }
+
+const isEntryRow = (row: TreeRow): row is EntryRow => row.kind === "entry"
+
+const withoutTrailingSlash = (path: string) => path.replace(/\/+$/, "")
 
 const baseName = (path: string) => {
-  const trimmed = path.replace(/\/+$/, "")
+  const trimmed = withoutTrailingSlash(path)
   return trimmed.slice(trimmed.lastIndexOf("/") + 1)
+}
+
+const parentPath = (path: string) => {
+  const trimmed = withoutTrailingSlash(path)
+  const index = trimmed.lastIndexOf("/")
+  return index < 0 ? "" : trimmed.slice(0, index)
 }
 
 function sortEntries(entries: FileSystemEntry[]) {
@@ -64,15 +73,21 @@ function FilesPanel(props: {
   } as const
   const [rowPress, setRowPress] = createSignal<{ path: string; x: number; y: number }>()
   const [buttonPress, setButtonPress] = createSignal<{ kind: "chat" | "back"; x: number; y: number }>()
+  const [cursorPath, setCursorPath] = createSignal<string>()
 
   const listings = new Map<string, FileSystemEntry[]>()
   const loading = new Set<string>()
   const failed = new Set<string>()
+  const rowRefs = new Map<string, BoxRenderable>()
 
   let previewRef: CodeRenderable | undefined
+  let treeRef: ScrollBoxRenderable | undefined
   let scope = 0
   let fileJob = 0
   let lastKey: string | undefined
+
+  // Opening Files should hand the keyboard to the tree so arrow keys work immediately.
+  onMount(() => props.panel.focus())
 
   const directory = () => context.data.session.get(props.panel.sessionID)?.location.directory
   const wide = () => props.panel.width >= WIDE_MIN_WIDTH
@@ -114,6 +129,27 @@ function FilesPanel(props: {
 
     walk("", 0)
     return output
+  })
+
+  const entries = createMemo(() => rows().filter(isEntryRow))
+
+  createEffect(() => {
+    const visible = entries()
+    const current = cursorPath()
+    if (visible.length === 0) {
+      if (current !== undefined) setCursorPath(undefined)
+      return
+    }
+    if (current && visible.some((row) => row.path === current)) return
+    const open = selectedFile()
+    const preferred = open ? visible.find((row) => row.path === open) : undefined
+    setCursorPath((preferred ?? visible[0]!).path)
+  })
+
+  createEffect(() => {
+    cursorPath()
+    rows()
+    ensureCursorVisible()
   })
 
   const previewPath = () => {
@@ -167,7 +203,7 @@ function FilesPanel(props: {
     if (state.kind === "text") return "Drag to highlight, then explain from the composer"
     if (state.kind === "loading") return `Loading ${baseName(state.path)}…`
     if (state.kind === "error") return "Preview unavailable"
-    return "Click a file to preview"
+    return "Click a file, or use ↑/↓ and Enter"
   }
 
   function loadDirectory(path: string, dir: string, version: number) {
@@ -199,6 +235,8 @@ function FilesPanel(props: {
     failed.clear()
     setExpanded([""])
     setSelectedFile(undefined)
+    setCursorPath(undefined)
+    rowRefs.clear()
     setPreview({ kind: "empty" })
     props.setNotice(undefined)
     const saved = untrack(() => props.excerpt())
@@ -266,6 +304,98 @@ function FilesPanel(props: {
     }
   }
 
+  function ensureCursorVisible() {
+    const path = cursorPath()
+    const tree = treeRef
+    if (!path || !tree || tree.isDestroyed) return
+    try {
+      tree.afterLayout(() => {
+        if (tree.isDestroyed || cursorPath() !== path) return
+        const element = rowRefs.get(path)
+        if (!element || element.isDestroyed) return
+        let parent = element.parent
+        while (parent && parent !== tree) parent = parent.parent
+        if (parent !== tree) return
+        try {
+          tree.scrollChildIntoView(element, { align: "nearest" })
+        } catch {
+          // The row can be replaced while the tree rerenders; the next move retries.
+        }
+      })
+    } catch {
+      // The tree can close before its next layout.
+    }
+  }
+
+  function cursorEntry() {
+    const path = cursorPath()
+    return path ? entries().find((row) => row.path === path) : undefined
+  }
+
+  function moveCursor(delta: number) {
+    const visible = entries()
+    if (visible.length === 0) return
+    const index = visible.findIndex((row) => row.path === cursorPath())
+    const next = Math.max(0, Math.min(visible.length - 1, (index < 0 ? 0 : index) + delta))
+    setCursorPath(visible[next]!.path)
+    ensureCursorVisible()
+  }
+
+  function expandOrDescend() {
+    const row = cursorEntry()
+    if (!row) {
+      moveCursor(1)
+      return
+    }
+    if (row.type !== "directory") return
+    if (!expanded().includes(row.path)) {
+      toggleDirectory(row.path)
+      return
+    }
+    const visible = entries()
+    const index = visible.findIndex((entry) => entry.path === row.path)
+    const child = visible[index + 1]
+    if (child && child.depth > row.depth) {
+      setCursorPath(child.path)
+      ensureCursorVisible()
+    }
+  }
+
+  function closePreview() {
+    fileJob++
+    setSelectedFile(undefined)
+    setPreview({ kind: "empty" })
+    props.panel.focus()
+  }
+
+  function collapseOrReturn() {
+    if (!wide() && selectedFile() !== undefined) {
+      closePreview()
+      return
+    }
+    const row = cursorEntry()
+    if (!row) return
+    if (row.type === "directory" && expanded().includes(row.path)) {
+      toggleDirectory(row.path)
+      return
+    }
+    const parent = parentPath(row.path)
+    if (!parent) return
+    const parentRow = entries().find(
+      (entry) => entry.type === "directory" && withoutTrailingSlash(entry.path) === parent,
+    )
+    if (!parentRow) return
+    setCursorPath(parentRow.path)
+    ensureCursorVisible()
+  }
+
+  function activateCursor() {
+    const row = cursorEntry()
+    if (!row) return
+    if (row.type === "directory") toggleDirectory(row.path)
+    else void openFile(row.path)
+  }
+
   function saveSelection() {
     const element = previewRef
     if (!element || element.isDestroyed || !element.hasSelection()) return
@@ -296,24 +426,31 @@ function FilesPanel(props: {
   context.renderer.on("selection", onSelection)
   // OpenCode intercepts Escape to clear highlights before its keymap dispatches it.
   context.renderer.keyInput.prependListener("keypress", onEscape)
+  context.renderer.keyInput.prependListener("keypress", onNavigate)
   onCleanup(() => {
     scope++
     context.renderer.off("selection", onSelection)
     context.renderer.keyInput.off("keypress", onEscape)
+    context.renderer.keyInput.off("keypress", onNavigate)
     fileJob++
     previewRef = undefined
+    treeRef = undefined
+    rowRefs.clear()
   })
 
-  function rowDown(row: TreeRow & { kind: "entry" }, event: TuiMouseEvent) {
+  function rowDown(row: EntryRow, event: TuiMouseEvent) {
     if (event.button !== 0) return
+    props.panel.focus()
+    setCursorPath(row.path)
     setRowPress({ path: row.path, x: event.x, y: event.y })
   }
 
-  function rowUp(row: TreeRow & { kind: "entry" }, event: TuiMouseEvent) {
+  function rowUp(row: EntryRow, event: TuiMouseEvent) {
     const press = rowPress()
     if (event.button !== 0 || press?.path !== row.path) return
     setRowPress(undefined)
     if (Math.abs(event.x - press.x) > 1 || Math.abs(event.y - press.y) > 1) return
+    setCursorPath(row.path)
     if (row.type === "directory") toggleDirectory(row.path)
     else void openFile(row.path)
   }
@@ -329,8 +466,7 @@ function FilesPanel(props: {
     setButtonPress(undefined)
     if (Math.abs(event.x - press.x) > 1 || Math.abs(event.y - press.y) > 1) return
     if (kind === "back") {
-      setSelectedFile(undefined)
-      setPreview({ kind: "empty" })
+      closePreview()
       return
     }
     closePanel()
@@ -343,6 +479,46 @@ function FilesPanel(props: {
     key.stopPropagation()
     context.renderer.clearSelection()
     closePanel()
+  }
+
+  function onNavigate(key: KeyEvent) {
+    if (key.eventType === "release") return
+    if (key.ctrl || key.shift || key.meta || key.option || key.super || key.hyper) return
+    if (!props.panel.focused || context.keymap.mode.current() !== "base") return
+    if (!directory()) return
+
+    // In a narrow panel the preview replaces the tree; Left returns to the tree.
+    if (!wide() && selectedFile() !== undefined) {
+      if (key.name !== "left") return
+      key.preventDefault()
+      key.stopPropagation()
+      closePreview()
+      return
+    }
+
+    switch (key.name) {
+      case "up":
+        moveCursor(-1)
+        break
+      case "down":
+        moveCursor(1)
+        break
+      case "left":
+        collapseOrReturn()
+        break
+      case "right":
+        expandOrDescend()
+        break
+      case "return":
+      case "enter":
+      case "space":
+        activateCursor()
+        break
+      default:
+        return
+    }
+    key.preventDefault()
+    key.stopPropagation()
   }
 
   function closePanel() {
@@ -379,6 +555,9 @@ function FilesPanel(props: {
         }
       >
         <scrollbox
+          ref={(element) => {
+            treeRef = element
+          }}
           flexGrow={1}
           minHeight={0}
           scrollY
@@ -418,19 +597,38 @@ function FilesPanel(props: {
                 </box>
               ) : (
                 <box
+                  ref={(element) => {
+                    if (!element) return
+                    rowRefs.set(row.path, element)
+                    if (row.path === cursorPath()) ensureCursorVisible()
+                  }}
                   height={1}
                   flexShrink={0}
                   width={treeColumns()}
                   flexDirection="row"
-                  paddingLeft={1 + row.depth * 2}
                   paddingRight={1}
-                  backgroundColor={selectedFile() === row.path ? theme.background.raised.high : undefined}
+                  backgroundColor={
+                    cursorPath() === row.path
+                      ? theme.background.raised.max
+                      : selectedFile() === row.path
+                        ? theme.background.raised.high
+                        : undefined
+                  }
                   onMouseDown={(event) => rowDown(row, event)}
                   onMouseUp={(event) => rowUp(row, event)}
                 >
                   <text
                     selectable={false}
-                    width={Math.max(1, treeColumns() - (1 + row.depth * 2) - 1)}
+                    width={1}
+                    flexShrink={0}
+                    height={1}
+                    fg={cursorPath() === row.path ? theme.text.action.primary.base : theme.text.faint}
+                  >
+                    {cursorPath() === row.path ? "▌" : " "}
+                  </text>
+                  <text
+                    selectable={false}
+                    width={Math.max(1, treeColumns() - 2)}
                     height={1}
                     wrapMode="none"
                     truncate
@@ -439,15 +637,22 @@ function FilesPanel(props: {
                         ? theme.text.action.primary.base
                         : row.state
                           ? decorations[row.state].fg
-                          : selectedFile() === row.path ? theme.text.base : theme.text.muted
+                          : selectedFile() === row.path || cursorPath() === row.path
+                            ? theme.text.base
+                            : theme.text.muted
                     }
-                    attributes={row.type === "directory" || selectedFile() === row.path ? TextAttributes.BOLD : 0}
+                    attributes={
+                      row.type === "directory" || selectedFile() === row.path || cursorPath() === row.path
+                        ? TextAttributes.BOLD
+                        : 0
+                    }
                   >
-                    {row.type === "directory"
-                      ? (expanded().includes(row.path) ? "▾" : "▸")
-                      : row.state ? decorations[row.state].badge : "·"} {baseName(row.path)}
+                    {`${" ".repeat(row.depth * 2)}${
+                      row.type === "directory"
+                        ? (expanded().includes(row.path) ? "▾" : "▸")
+                        : row.state ? decorations[row.state].badge : "·"
+                    } ${baseName(row.path)}`}
                   </text>
-
                 </box>
               )
             }
