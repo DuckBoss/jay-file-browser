@@ -914,10 +914,11 @@ export default Plugin.define({
             // Let dialogs and the shell composer keep Ctrl+B; only open Files from normal prompt focus.
             if (context.keymap.mode.current() !== "base") return false
             if (context.renderer.currentFocusedEditor?.traits.status === "SHELL") return false
-            // Keep the native Ctrl+B background action while a session is running. Slash and palette
-            // invocations have no key event, so /files still opens during a run.
+            // Slash and palette dispatch a synthetic "command" event. Only Ctrl+B should
+            // fall through to the native background action while a session is running.
+            const ctrlB = event?.name === "b" && event.ctrl
             const route = context.ui.router.current()
-            if (event && route.type === "session" && context.data.session.status(route.sessionID) === "running") return false
+            if (ctrlB && route.type === "session" && context.data.session.status(route.sessionID) === "running") return false
             if (context.ui.panel.current()?.name === PANEL_NAME) return
             if (!context.ui.panel.open(PANEL_NAME)) {
               context.ui.toast.show({
