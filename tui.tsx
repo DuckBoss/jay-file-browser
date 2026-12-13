@@ -1,15 +1,17 @@
 import type { FileSystemEntry } from "@opencode/client"
 import { Plugin, usePlugin } from "@opencode/plugin/tui"
 import type { PanelInput } from "@opencode/plugin/tui/context"
-import { pathToFiletype, SyntaxStyle, TextAttributes, type BoxRenderable, type CodeRenderable, type KeyEvent, type MouseEvent as TuiMouseEvent, type ScrollBoxRenderable } from "@opentui/core"
-import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, untrack } from "solid-js"
-import { FilesRpc, MAX_EXCERPT_BYTES, MAX_WATCH_DIRECTORIES, WATCH_RENEW_MS, type GitFileState, type GitStatusOutput, type PreviewOutput, type WatchInvalidation, type WatchStatus } from "./rpc.js"
+import { pathToFiletype, RGBA, SyntaxStyle, TextAttributes, parseColor, rgbToHex, type BoxRenderable, type CodeRenderable, type ColorInput, type DiffRenderable, type KeyEvent, type LineNumberRenderable, type MouseEvent as TuiMouseEvent, type ScrollBoxRenderable } from "@opentui/core"
+import type { ExtendedComponentProps } from "@opentui/solid"
+import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, onMount, untrack } from "solid-js"
+import { FilesRpc, MAX_EXCERPT_BYTES, MAX_WATCH_DIRECTORIES, WATCH_RENEW_MS, type GitDiffOutput, type GitFileState, type GitStatusOutput, type PreviewOutput, type WatchInvalidation, type WatchStatus } from "./rpc.js"
 
 const PANEL_NAME = "local.jay-file-browser"
 const TOAST_DURATION = 3000
 const TREE_WIDTH = 30
 const WIDE_MIN_WIDTH = 72
 const REFRESH_HINT_MIN_WIDTH = 40
+const READ_ONLY_MIN_WIDTH = 48
 const encoder = new TextEncoder()
 
 type Excerpt = {
@@ -24,6 +26,29 @@ type PreviewState =
   | { readonly kind: "loading"; readonly path: string }
   | { readonly kind: "text"; readonly path: string; readonly text: string }
   | { readonly kind: "error"; readonly path: string; readonly message: string }
+
+type PreviewMode = "file" | "diff"
+
+type DiffState =
+  | { readonly kind: "idle" }
+  | { readonly kind: "loading"; readonly path: string }
+  | { readonly kind: "diff"; readonly path: string; readonly patch: string }
+  | { readonly kind: "empty"; readonly path: string }
+  | { readonly kind: "error"; readonly path: string; readonly message: string }
+
+type PanelButton = "chat" | "back" | "file" | "diff"
+type LineNumberProps = ExtendedComponentProps<typeof LineNumberRenderable>
+type DiffProps = ExtendedComponentProps<typeof DiffRenderable>
+
+// OpenTUI 0.9.13 ships <line_number> and <diff> at runtime but does not declare them in the Solid JSX block.
+declare module "@opentui/solid/jsx-runtime" {
+  namespace JSX {
+    interface IntrinsicElements {
+      line_number: LineNumberProps
+      diff: DiffProps
+    }
+  }
+}
 
 type PreviewInitial = {
   readonly path: string
@@ -80,6 +105,17 @@ function sameDirectories(left: readonly string[] | undefined, right: readonly st
   return left.every((path, index) => path === right[index])
 }
 
+function tintColor(foreground: ColorInput, background: ColorInput, amount: number) {
+  const fg = parseColor(foreground)
+  const bg = parseColor(background)
+  return RGBA.fromValues(
+    bg.r + (fg.r - bg.r) * amount,
+    bg.g + (fg.g - bg.g) * amount,
+    bg.b + (fg.b - bg.b) * amount,
+    1,
+  )
+}
+
 function normalizeDirectoryPath(path: string) {
   return path === "/" ? path : path.replace(/\/+$/, "")
 }
@@ -109,6 +145,9 @@ function FilesPanel(props: {
   const [treeVersion, setTreeVersion] = createSignal(0)
   const [selectedFile, setSelectedFile] = createSignal<string>()
   const [preview, setPreview] = createSignal<PreviewState>({ kind: "empty" })
+  const [viewMode, setViewMode] = createSignal<PreviewMode>("diff")
+  const [diff, setDiff] = createSignal<DiffState>({ kind: "idle" })
+  const [diffAvailable, setDiffAvailable] = createSignal(true)
   const [gitStates, setGitStates] = createSignal<ReadonlyMap<string, GitFileState>>(new Map())
   const decorations = {
     staged: { badge: "S", fg: theme.text.feedback.success.base },
@@ -117,8 +156,10 @@ function FilesPanel(props: {
     untracked: { badge: "?", fg: theme.text.feedback.info.base },
     conflict: { badge: "!", fg: theme.text.feedback.error.base },
   } as const
+  const diffAddedBg = tintColor(theme.text.feedback.success.base, theme.background.base, 0.2)
+  const diffRemovedBg = tintColor(theme.text.feedback.error.base, theme.background.base, 0.2)
   const [rowPress, setRowPress] = createSignal<{ path: string; x: number; y: number }>()
-  const [buttonPress, setButtonPress] = createSignal<{ kind: "chat" | "back"; x: number; y: number }>()
+  const [buttonPress, setButtonPress] = createSignal<{ kind: PanelButton; x: number; y: number }>()
   const [cursorPath, setCursorPath] = createSignal<string>()
 
   const listings = new Map<string, FileSystemEntry[]>()
@@ -133,6 +174,7 @@ function FilesPanel(props: {
   let previewJob = 0
   let previewInitial: PreviewInitial | undefined
   let previewDeferred = false
+  let diffRequest = 0
   let gitJob = 0
   let lastKey: string | undefined
   let disposed = false
@@ -257,6 +299,24 @@ function FilesPanel(props: {
     return state.kind === "text" ? state.text : ""
   }
 
+  const currentDiff = () => {
+    const path = selectedFile()
+    if (!path) return undefined
+    const state = diff()
+    return state.kind !== "idle" && state.path === path ? state : undefined
+  }
+
+  const diffPatch = createMemo(() => {
+    const state = diff()
+    const path = selectedFile()
+    return state.kind === "diff" && state.path === path ? state.patch : undefined
+  })
+
+  const diffScreen = createMemo<"file" | "diff">(() => {
+    if (viewMode() !== "diff" || !diffAvailable()) return "file"
+    return diffPatch() !== undefined ? "diff" : "file"
+  })
+
   const syntaxStyle = createMemo(() => {
     const renderer = context.renderer
     const { syntax, markdown, text } = context.theme
@@ -294,10 +354,23 @@ function FilesPanel(props: {
     if (notice) return notice
     const saved = props.excerpt()
     if (saved) return `Selection saved from ${saved.path}`
-    const state = preview()
-    if (state.kind === "text") return "Drag to highlight, then explain from the composer"
-    if (state.kind === "loading") return `Loading ${baseName(state.path)}…`
-    if (state.kind === "error") return "Preview unavailable"
+    const previewState = preview()
+    if (viewMode() === "diff" && diffAvailable()) {
+      const state = currentDiff()
+      if (state?.kind === "diff") return "Diff · d shows the file"
+      if (state?.kind === "loading") {
+        return previewState.kind === "text" ? "Loading diff · showing file" : "Loading diff…"
+      }
+      if (state?.kind === "empty") {
+        return previewState.kind === "text" ? "No changes · showing file" : "No changes"
+      }
+      if (state?.kind === "error") {
+        return previewState.kind === "text" ? "Diff unavailable · showing file" : "Diff unavailable"
+      }
+    }
+    if (previewState.kind === "text") return "Drag to highlight, then explain from the composer"
+    if (previewState.kind === "loading") return `Loading ${baseName(previewState.path)}…`
+    if (previewState.kind === "error") return "Preview unavailable"
     return "Click a file, or use ↑/↓ and Enter"
   }
 
@@ -315,12 +388,47 @@ function FilesPanel(props: {
     return false
   }
 
+  function toDiffState(path: string, result: GitDiffOutput): DiffState {
+    if (result.kind === "error") {
+      return { kind: "error", path, message: result.message || "Diff unavailable." }
+    }
+    if (result.kind !== "diff") return { kind: "empty", path }
+    const patch = typeof result.patch === "string" ? result.patch : ""
+    if (!patch.trim()) return { kind: "empty", path }
+    return { kind: "diff", path, patch }
+  }
+
+  function sameDiffState(left: DiffState, right: DiffState) {
+    if (left.kind === "idle" || right.kind === "idle") return left.kind === right.kind
+    if (left.kind !== right.kind) return false
+    if (left.path !== right.path) return false
+    if (left.kind === "diff" && right.kind === "diff") return left.patch === right.patch
+    if (left.kind === "error" && right.kind === "error") return left.message === right.message
+    return true
+  }
+
   function clearStaleExcerpt(path: string, dir: string) {
     const saved = untrack(() => props.excerpt())
     if (!saved) return
     if (saved.sessionID === props.panel.sessionID && saved.directory === dir && saved.path === path) {
       props.setExcerpt(undefined)
     }
+  }
+
+  function clearDiffExcerpt(path: string) {
+    const dir = directory()
+    const saved = untrack(() => props.excerpt())
+    if (
+      dir &&
+      saved &&
+      saved.sessionID === props.panel.sessionID &&
+      saved.directory === dir &&
+      saved.path === path
+    ) {
+      props.setExcerpt(undefined)
+    }
+    // Inline diffs are read-only changes, not source excerpts for /explain.
+    context.renderer.clearSelection()
   }
 
   function stopWatchKey(sessionID: string, watchID: string, dir: string | undefined) {
@@ -590,6 +698,81 @@ function FilesPanel(props: {
     }
   }
 
+  async function requestDiff(path: string, showLoading: boolean) {
+    const dir = directory()
+    if (!dir || disposed || !diffAvailable() || viewMode() !== "diff") return
+    const version = scope
+    const job = fileJob
+    const request = ++diffRequest
+    if (showLoading) setDiff({ kind: "loading", path })
+
+    let result: GitDiffOutput | undefined
+    try {
+      result = (await context.client.rpc(FilesRpc).gitDiff(
+        { sessionID: props.panel.sessionID, path },
+        { location: { directory: dir } },
+      )) as GitDiffOutput
+    } catch (error) {
+      if (
+        disposed ||
+        version !== scope ||
+        job !== fileJob ||
+        request !== diffRequest ||
+        selectedFile() !== path ||
+        viewMode() !== "diff"
+      ) {
+        return
+      }
+      if (isMissingMethod(error)) {
+        // Older servers have no gitDiff. Keep browsing in the normal file preview.
+        if (diffAvailable()) {
+          setDiffAvailable(false)
+          setViewMode("file")
+          setDiff({ kind: "idle" })
+          context.ui.toast.show({
+            title: "Diff view",
+            message: "This server does not support diff view. Showing the file instead.",
+            variant: "info",
+            duration: TOAST_DURATION,
+          })
+        }
+        return
+      }
+      const state = diff()
+      const loading = state.kind === "loading" && state.path === path
+      if (showLoading || loading) {
+        // A background refresh may have superseded the initial load. Settle the
+        // pending state so the normal file preview and its status can take over.
+        setDiff({ kind: "error", path, message: "Diff unavailable." })
+      }
+      return
+    }
+
+    if (
+      disposed ||
+      version !== scope ||
+      job !== fileJob ||
+      request !== diffRequest ||
+      selectedFile() !== path ||
+      viewMode() !== "diff"
+    ) {
+      return
+    }
+
+    if (!result) {
+      const state = diff()
+      const loading = state.kind === "loading" && state.path === path
+      if (showLoading || loading) {
+        setDiff({ kind: "error", path, message: "Diff unavailable." })
+      }
+      return
+    }
+
+    const next = toDiffState(path, result)
+    if (!sameDiffState(diff(), next)) setDiff(next)
+    if (next.kind === "diff") clearDiffExcerpt(path)
+  }
+
   async function pumpRefresh() {
     if (refreshBusy || disposed) return
     refreshBusy = true
@@ -607,6 +790,12 @@ function FilesPanel(props: {
         for (const path of pendingDirectories) if (!loading.has(path)) ready.push(path)
         const git = pendingGit
         const previewChanged = pendingPreview
+        const selected = selectedFile()
+        const diffChanged =
+          (git || previewChanged) &&
+          selected !== undefined &&
+          viewMode() === "diff" &&
+          diffAvailable()
         if (ready.length === 0 && !git && !previewChanged) break
         for (const path of ready) pendingDirectories.delete(path)
         if (git) pendingGit = false
@@ -615,6 +804,7 @@ function FilesPanel(props: {
         const jobs: Promise<unknown>[] = ready.map((path) => refreshDirectory(path, dir, version))
         if (git) jobs.push(refreshGit(version))
         if (previewChanged) jobs.push(refreshPreview(version))
+        if (diffChanged && selected) jobs.push(requestDiff(selected, false))
         await Promise.all(jobs)
         if (version !== scope) break
       }
@@ -712,6 +902,7 @@ function FilesPanel(props: {
     previewJob++
     previewInitial = undefined
     previewDeferred = false
+    diffRequest++
     revealCursorAfterMount = false
     gitJob++
     resetWatch()
@@ -723,6 +914,7 @@ function FilesPanel(props: {
     setCursorPath(undefined)
     rowRefs.clear()
     setPreview({ kind: "empty" })
+    setDiff({ kind: "idle" })
     props.setNotice(undefined)
     const saved = untrack(() => props.excerpt())
     if (saved && (saved.sessionID !== sessionID || (dir !== undefined && saved.directory !== dir))) {
@@ -779,6 +971,12 @@ function FilesPanel(props: {
     props.setExcerpt(undefined)
     props.setNotice(undefined)
     setPreview({ kind: "loading", path })
+    if (viewMode() === "diff" && diffAvailable()) {
+      void requestDiff(path, true)
+    } else {
+      diffRequest++
+      setDiff({ kind: "idle" })
+    }
 
     let result: PreviewOutput | undefined
     try {
@@ -867,12 +1065,35 @@ function FilesPanel(props: {
     previewJob++
     previewInitial = undefined
     previewDeferred = false
+    diffRequest++
     // The narrow preview replaces the tree, so the returning tree needs one reveal.
     revealCursorAfterMount = !wide()
     setSelectedFile(undefined)
     queueWatchUpdate(false)
     setPreview({ kind: "empty" })
+    setDiff({ kind: "idle" })
     props.panel.focus()
+  }
+
+  function selectMode(mode: PreviewMode) {
+    if (mode === viewMode() || (mode === "diff" && !diffAvailable())) return
+    setViewMode(mode)
+    context.renderer.clearSelection()
+    if (mode === "file") {
+      diffRequest++
+      setDiff({ kind: "idle" })
+      // Catch the file up on edits that arrived while only the diff was visible.
+      if (selectedFile() !== undefined) void refreshPreview(scope)
+      return
+    }
+    const path = selectedFile()
+    if (!path) return
+    clearDiffExcerpt(path)
+    void requestDiff(path, true)
+  }
+
+  function toggleMode() {
+    selectMode(viewMode() === "diff" ? "file" : "diff")
   }
 
   function collapseOrReturn() {
@@ -904,6 +1125,7 @@ function FilesPanel(props: {
   }
 
   function saveSelection() {
+    if (diffScreen() !== "file") return
     const element = previewRef
     if (!element || element.isDestroyed || !element.hasSelection()) return
     const text = element.getSelectedText()
@@ -949,6 +1171,7 @@ function FilesPanel(props: {
     previewJob++
     previewInitial = undefined
     previewDeferred = false
+    diffRequest++
     revealCursorAfterMount = false
     gitJob++
     resetWatch()
@@ -974,12 +1197,13 @@ function FilesPanel(props: {
     else void openFile(row.path)
   }
 
-  function buttonDown(kind: "chat" | "back", event: TuiMouseEvent) {
+  function buttonDown(kind: PanelButton, event: TuiMouseEvent) {
     if (event.button !== 0) return
+    if (kind === "file" || kind === "diff") props.panel.focus()
     setButtonPress({ kind, x: event.x, y: event.y })
   }
 
-  function buttonUp(kind: "chat" | "back", event: TuiMouseEvent) {
+  function buttonUp(kind: PanelButton, event: TuiMouseEvent) {
     const press = buttonPress()
     if (event.button !== 0 || press?.kind !== kind) return
     setButtonPress(undefined)
@@ -988,7 +1212,11 @@ function FilesPanel(props: {
       closePreview()
       return
     }
-    closePanel()
+    if (kind === "chat") {
+      closePanel()
+      return
+    }
+    selectMode(kind)
   }
 
   function onEscape(key: KeyEvent) {
@@ -1010,6 +1238,14 @@ function FilesPanel(props: {
       key.preventDefault()
       key.stopPropagation()
       manualRefresh()
+      return
+    }
+
+    if (key.name === "d") {
+      if (selectedFile() === undefined || !diffAvailable()) return
+      key.preventDefault()
+      key.stopPropagation()
+      toggleMode()
       return
     }
 
@@ -1235,38 +1471,55 @@ function FilesPanel(props: {
           >
             {previewPath()}
           </text>
-          <text selectable={false} flexShrink={0} fg={theme.text.faint}>
-            READ-ONLY
-          </text>
-        </box>
-
-        <Show
-          when={preview().kind === "text"}
-          fallback={
-            <box flexGrow={1} padding={1}>
-              <Show when={preview().kind === "loading"}>
-                <text selectable={false} fg={theme.text.muted}>
-                  Loading…
-                </text>
-              </Show>
-              <Show when={preview().kind === "error"}>
-                <text selectable={false} fg={theme.text.feedback.error.base} wrapMode="word">
-                  {previewMessage()}
-                </text>
-              </Show>
-            </box>
-          }
-        >
-          <Show
-            when={previewText().length > 0}
-            fallback={
-              <box flexGrow={1} padding={1}>
-                <text selectable={false} fg={theme.text.faint}>
-                  Empty file.
+          <Show when={diffAvailable()}>
+            <box
+              height={1}
+              flexShrink={0}
+              flexDirection="row"
+              marginLeft={1}
+              backgroundColor={theme.background.raised.high}
+            >
+              <box
+                height={1}
+                paddingX={1}
+                backgroundColor={viewMode() === "file" ? theme.background.raised.max : undefined}
+                onMouseDown={(event) => buttonDown("file", event)}
+                onMouseUp={(event) => buttonUp("file", event)}
+              >
+                <text
+                  selectable={false}
+                  fg={viewMode() === "file" ? theme.text.action.primary.base : theme.text.muted}
+                  attributes={viewMode() === "file" ? TextAttributes.BOLD : 0}
+                >
+                  File
                 </text>
               </box>
-            }
-          >
+              <box
+                height={1}
+                paddingX={1}
+                backgroundColor={viewMode() === "diff" ? theme.background.raised.max : undefined}
+                onMouseDown={(event) => buttonDown("diff", event)}
+                onMouseUp={(event) => buttonUp("diff", event)}
+              >
+                <text
+                  selectable={false}
+                  fg={viewMode() === "diff" ? theme.text.action.primary.base : theme.text.muted}
+                  attributes={viewMode() === "diff" ? TextAttributes.BOLD : 0}
+                >
+                  Diff
+                </text>
+              </box>
+            </box>
+          </Show>
+          <Show when={props.panel.width >= READ_ONLY_MIN_WIDTH}>
+            <text selectable={false} flexShrink={0} fg={theme.text.faint} marginLeft={1}>
+              READ-ONLY
+            </text>
+          </Show>
+        </box>
+
+        <Show when={selectedFile()} keyed>
+          {(_path) => (
             <scrollbox
               flexGrow={1}
               minHeight={0}
@@ -1281,23 +1534,84 @@ function FilesPanel(props: {
               }}
             >
               <box width="100%" padding={1}>
-                <code
-                  ref={(element) => {
-                    previewRef = element
-                  }}
-                  content={previewText()}
-                  filetype={pathToFiletype(previewPath())}
-                  syntaxStyle={syntaxStyle()}
-                  conceal={false}
-                  selectable
-                  fg={theme.text.base}
-                  wrapMode="char"
-                  selectionBg={theme.background.selection}
-                  selectionFg={theme.text.selection}
-                />
+                <Switch>
+                  <Match when={diffScreen() === "diff"}>
+                    <diff
+                      diff={diffPatch() ?? ""}
+                      view="unified"
+                      width="100%"
+                      filetype={pathToFiletype(previewPath())}
+                      syntaxStyle={syntaxStyle()}
+                      wrapMode="char"
+                      showLineNumbers
+                      addedBg={diffAddedBg}
+                      removedBg={diffRemovedBg}
+                      addedLineNumberBg={diffAddedBg}
+                      removedLineNumberBg={diffRemovedBg}
+                      addedSignColor={theme.text.feedback.success.base}
+                      removedSignColor={theme.text.feedback.error.base}
+                      lineNumberFg={theme.text.muted}
+                      lineNumberBg={theme.background.base}
+                      selectionBg={theme.background.selection}
+                      selectionFg={theme.text.selection}
+                    />
+                  </Match>
+                  <Match when={true}>
+                    <Show
+                      when={preview().kind === "text"}
+                      fallback={
+                        <box width="100%" flexDirection="column">
+                          <Show when={preview().kind === "loading"}>
+                            <text selectable={false} fg={theme.text.muted}>
+                              Loading…
+                            </text>
+                          </Show>
+                          <Show when={preview().kind === "error"}>
+                            <text selectable={false} fg={theme.text.feedback.error.base} wrapMode="word">
+                              {previewMessage()}
+                            </text>
+                          </Show>
+                        </box>
+                      }
+                    >
+                      <Show
+                        when={previewText().length > 0}
+                        fallback={
+                          <text selectable={false} fg={theme.text.faint}>
+                            Empty file.
+                          </text>
+                        }
+                      >
+                        <line_number
+                          width="100%"
+                          fg={theme.text.muted}
+                          bg={theme.background.base}
+                        >
+                          <code
+                            ref={(element) => {
+                              previewRef = element
+                            }}
+                            flexGrow={1}
+                            flexBasis={0}
+                            minWidth={0}
+                            content={previewText()}
+                            filetype={pathToFiletype(previewPath())}
+                            syntaxStyle={syntaxStyle()}
+                            conceal={false}
+                            selectable
+                            fg={theme.text.base}
+                            wrapMode="char"
+                            selectionBg={theme.background.selection}
+                            selectionFg={theme.text.selection}
+                          />
+                        </line_number>
+                      </Show>
+                    </Show>
+                  </Match>
+                </Switch>
               </box>
             </scrollbox>
-          </Show>
+          )}
         </Show>
       </Show>
     </box>

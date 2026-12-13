@@ -1,7 +1,8 @@
 import { Rpc } from "@opencode/plugin/rpc"
 
 export const MAX_PREVIEW_BYTES = 128 * 1024
-export const MAX_DIFF_BYTES = 128 * 1024
+// Full context adds a marker byte per line, plus the removed lines.
+export const MAX_DIFF_BYTES = 4 * MAX_PREVIEW_BYTES
 export const MAX_EXCERPT_BYTES = 32 * 1024
 export const MAX_WATCH_DIRECTORIES = 64
 // Renew only the watch lease; file and Git reads are driven by invalidations.
@@ -33,11 +34,9 @@ const gitFileStates = ["staged", "unstaged", "mixed", "untracked", "conflict"] a
 export type GitFileState = (typeof gitFileStates)[number]
 export type GitStatusOutput = { files: { path: string; state: GitFileState }[] }
 
-const gitDiffKinds = ["staged", "unstaged", "untracked"] as const
 export type GitDiffInput = { readonly sessionID: string; readonly path: string }
-export type GitDiffSection = { readonly kind: (typeof gitDiffKinds)[number]; readonly patch: string }
 export type GitDiffOutput =
-  | { readonly kind: "diff"; readonly sections: readonly GitDiffSection[] }
+  | { readonly kind: "diff"; readonly patch: string }
   | { readonly kind: "empty" }
   | { readonly kind: "error"; readonly message: string }
 
@@ -132,16 +131,7 @@ export const FilesRpc = Rpc.define({
         type: "object",
         properties: {
           kind: { enum: ["diff", "empty", "error"] },
-          sections: {
-            type: "array",
-            maxItems: gitDiffKinds.length,
-            items: {
-              type: "object",
-              properties: { kind: { enum: [...gitDiffKinds] }, patch: { type: "string", maxLength: MAX_DIFF_BYTES } },
-              required: ["kind", "patch"],
-              additionalProperties: false,
-            },
-          },
+          patch: { type: "string", maxLength: MAX_DIFF_BYTES },
           message: { type: "string" },
         },
         required: ["kind"],
