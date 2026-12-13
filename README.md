@@ -2,11 +2,23 @@
 
 A read-only file browser for the OpenCode terminal UI. Press **Ctrl+B** in the idle composer or run `/files` to browse the active session's working directory, then use `/explain` to get an explanation of just the text you highlight.
 
-## Install from a checkout
+## Installation
 
 Tested with OpenCode v2.5.1. Previews and live updates require a Linux OpenCode server with `/proc/self/fd` available. Use a terminal with mouse support to click through the tree or highlight text for `/explain`.
 
-Clone this repository on the machine running the OpenCode server. Add the checkout's absolute path to `plugins` in `~/.config/opencode/opencode.jsonc` (or `$XDG_CONFIG_HOME/opencode/opencode.jsonc` if set). If you already have an `opencode.json` or `opencode.jsonc`, add the entry there and keep your other settings.
+### Install from GitHub (recommended)
+
+Run this on the machine running the OpenCode server:
+
+```sh
+opencode plugin add 'github:DuckBoss/jay-file-browser#main'
+```
+
+This adds the plugin to your global OpenCode configuration and tracks the repository's `main` branch. Both the server and terminal parts load from this entry; no `cli.json` entry is needed.
+
+### Install from a local checkout
+
+For local development, clone this repository on the machine running the OpenCode server. Add the checkout's absolute path to `plugins` in `~/.config/opencode/opencode.jsonc` (or `$XDG_CONFIG_HOME/opencode/opencode.jsonc` if set). If you already have an `opencode.json` or `opencode.jsonc`, add the entry there and keep your other settings.
 
 ```jsonc
 {
@@ -14,7 +26,7 @@ Clone this repository on the machine running the OpenCode server. Add the checko
 }
 ```
 
-This entry loads both the server and terminal parts. No `cli.json` entry is needed. If switching from a copy in `~/.config/opencode/plugins/jay-file-browser`, move that copy out of `plugins/` so OpenCode doesn't keep loading it.
+Use only one installation method. If you switch methods, remove the old entry. If you have a copy in `~/.config/opencode/plugins/jay-file-browser`, move it out of `plugins/` so OpenCode doesn't keep loading it.
 
 ## Use
 
